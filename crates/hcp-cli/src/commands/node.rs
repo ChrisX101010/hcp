@@ -13,7 +13,7 @@ pub enum NodeCmd {
 pub struct StartArgs {
     #[arg(short, long, default_value = "8080")]
     pub port: u16,
-    /// Manually connect to a peer at <IP>:<PORT>
+    /// Manually connect to a local peer at a loopback address and port.
     #[arg(long)]
     pub connect: Option<String>,
 }
@@ -21,10 +21,7 @@ pub struct StartArgs {
 pub fn run(cmd: NodeCmd) -> Result<()> {
     match cmd {
         NodeCmd::Start(args) => {
-            println!("🌐 Starting HCP mesh node on port {}...", args.port);
-            if let Some(ref addr) = args.connect {
-                println!("🔗 Manually connecting to: {}", addr);
-            }
+            println!("Starting local legacy HCP mesh on port {}...", args.port);
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 let registry = Arc::new(ImageRegistry::new());
@@ -32,10 +29,8 @@ pub fn run(cmd: NodeCmd) -> Result<()> {
                 if let Some(addr) = args.connect {
                     node.add_initial_peer(addr);
                 }
-                if let Err(e) = node.run().await {
-                    eprintln!("Mesh node error: {}", e);
-                }
-            });
+                node.run().await
+            })?;
         }
         NodeCmd::List => {
             println!("Peer listing requires a running node daemon.");

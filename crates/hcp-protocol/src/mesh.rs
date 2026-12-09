@@ -1,15 +1,22 @@
+//! Local-only legacy mesh for development. Peer IDs in this transport are advisory.
+
 use crate::registry::ImageRegistry;
-use crate::transport::{Message, PeerConnection, TransportError};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use crate::transport::{Message, PeerConnection};
+use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::{hash_map::Entry, HashMap};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio::sync::{broadcast, Mutex};
-use tracing::{debug, error, info, warn};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, Mutex, Semaphore};
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+const MAX_LINKS: usize = 32;
+const MAX_MESH_FRAME: usize = 1024 * 1024;
+const LINK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeAdvertisement {
@@ -39,19 +46,32 @@ pub enum GossipMessage {
 
 pub struct MeshNode {
     pub id: String,
-    #[allow(dead_code)]
     port: u16,
     #[allow(dead_code)]
     registry: Arc<ImageRegistry>,
-    peers: Arc<Mutex<HashMap<String, PeerState>>>,
+    peers: Mutex<HashMap<String, PeerState>>,
     tx: broadcast::Sender<Message>,
     initial_peers: Vec<String>,
 }
 
-#[allow(dead_code)]
 struct PeerState {
-    addr: SocketAddr,
     last_seen: std::time::Instant,
+}
+
+fn parse_loopback_peer(input: &str) -> anyhow::Result<SocketAddr> {
+    let addr: SocketAddr = if let Some(port) = input.strip_prefix("localhost:") {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse::<u16>()?))
+    } else {
+        input
+            .parse()
+            .context("legacy mesh requires a numeric loopback IP and port")?
+    };
+    ensure!(
+        addr.ip().is_loopback(),
+        "legacy mesh peers must use loopback"
+    );
+    ensure!(addr.port() != 0, "legacy mesh peer port must be nonzero");
+    Ok(addr)
 }
 
 impl MeshNode {
@@ -61,7 +81,7 @@ impl MeshNode {
             id: Uuid::new_v4().to_string(),
             port,
             registry,
-            peers: Arc::new(Mutex::new(HashMap::new())),
+            peers: Mutex::new(HashMap::new()),
             tx,
             initial_peers: Vec::new(),
         }
@@ -72,264 +92,163 @@ impl MeshNode {
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
+        ensure!(
+            self.initial_peers.len() <= MAX_LINKS,
+            "too many legacy mesh peers"
+        );
+        let initial_peers = self
+            .initial_peers
+            .iter()
+            .map(|addr| parse_loopback_peer(addr))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port)).await?;
+        info!(
+            "Local legacy HCP mesh listening on {}",
+            listener.local_addr()?
+        );
+
         let node = Arc::new(self);
-        let listener = TcpListener::bind(("0.0.0.0", node.port)).await?;
-        info!("HCP mesh listening on 0.0.0.0:{}", node.port);
-
-        // Connect to manually specified peers
-        let init_peers = node.initial_peers.clone();
-        let node_clone = node.clone();
-        tokio::spawn(async move {
-            for addr in init_peers {
-                let parts: Vec<&str> = addr.split(':').collect();
-                if parts.len() == 2 {
-                    let adv = NodeAdvertisement {
-                        node_id: "manual".to_string(),
-                        hostname: parts[0].to_string(),
-                        port: parts[1].parse().unwrap_or(8080),
-                        capabilities: vec![],
-                    };
-                    if let Err(e) = node_clone.connect_to_peer(&adv).await {
-                        warn!("Failed to connect to manual peer {}: {}", addr, e);
-                    }
+        let slots = Arc::new(Semaphore::new(MAX_LINKS));
+        let mut tasks = JoinSet::new();
+        for addr in initial_peers {
+            let permit = Arc::clone(&slots).try_acquire_owned()?;
+            let node = Arc::clone(&node);
+            tasks.spawn(async move {
+                let _permit = permit;
+                if let Err(e) = node.connect_to_peer(addr).await {
+                    warn!("Local peer {} disconnected: {}", addr, e);
                 }
-            }
-        });
+            });
+        }
 
-        let adv = node.clone();
-        tokio::spawn(async move {
-            if let Err(e) = adv.advertise().await {
-                error!("mDNS advertise: {}", e);
-            }
-        });
+        let gossip = Arc::clone(&node);
+        tasks.spawn(async move { gossip.run_gossip().await });
 
-        let disc = node.clone();
-        tokio::spawn(async move {
-            if let Err(e) = disc.discover().await {
-                error!("mDNS discover: {}", e);
-            }
-        });
-
-        let acc = node.clone();
-        tokio::spawn(async move {
-            loop {
-                if let Ok((stream, addr)) = listener.accept().await {
-                    let n = acc.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = n.handle_incoming(stream, addr).await {
-                            warn!("Peer {} disconnected: {}", addr, e);
+        let shutdown = tokio::signal::ctrl_c();
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                signal = &mut shutdown => {
+                    signal?;
+                    break;
+                }
+                accepted = listener.accept() => {
+                    let (stream, addr) = accepted?;
+                    if !addr.ip().is_loopback() {
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                        continue;
+                    };
+                    let node = Arc::clone(&node);
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        if let Err(e) = node.handle_incoming(stream, addr).await {
+                            warn!("Local peer {} disconnected: {}", addr, e);
                         }
                     });
                 }
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Err(e)) = joined {
+                        warn!("Legacy mesh task ended: {}", e);
+                    }
+                }
             }
-        });
+        }
 
-        let gossip = node.clone();
-        tokio::spawn(async move { gossip.run_gossip().await });
-
-        tokio::signal::ctrl_c().await?;
+        tasks.shutdown().await;
         info!("Shutting down mesh node {}...", node.id);
         Ok(())
     }
 
-    async fn advertise(&self) -> anyhow::Result<()> {
-        let daemon = ServiceDaemon::new()?;
-        let safe_host = "hcp-node.local.";
-        let sys_hostname = std::env::var("HOSTNAME")
-            .or_else(|_| std::env::var("COMPUTERNAME"))
-            .unwrap_or_else(|_| "localhost".to_string());
-
-        let advert = NodeAdvertisement {
-            node_id: self.id.clone(),
-            hostname: sys_hostname,
-            port: self.port,
-            capabilities: vec!["hcp-node".to_string()],
-        };
-
-        let txt: HashMap<String, String> =
-            [("advert".to_string(), serde_json::to_string(&advert)?)].into();
-        let ip: IpAddr = Ipv4Addr::LOCALHOST.into();
-
-        let service =
-            ServiceInfo::new("_hcp._tcp.local.", &self.id, safe_host, ip, self.port, txt)?
-                .enable_addr_auto();
-
-        daemon.register(service)?;
-        info!("Advertised on mDNS: {} @ {}", self.id, safe_host);
-        Ok(())
+    async fn connect_to_peer(&self, addr: SocketAddr) -> anyhow::Result<()> {
+        let mut conn = tokio::time::timeout(
+            LINK_TIMEOUT,
+            PeerConnection::connect(&addr.to_string(), "pending"),
+        )
+        .await??;
+        self.send_hello(&mut conn).await?;
+        let peer_id = Self::recv_hello(&mut conn).await?;
+        self.run_peer(conn, peer_id, addr).await
     }
 
-    async fn discover(&self) -> anyhow::Result<()> {
-        let daemon = ServiceDaemon::new()?;
-        let browser = daemon.browse("_hcp._tcp.local.")?;
-        let mut seen = HashSet::new();
-        loop {
-            match browser.recv_timeout(Duration::from_secs(1)) {
-                Ok(ServiceEvent::ServiceResolved(info)) => {
-                    if let Some(ip) = info.get_addresses().iter().next() {
-                        if let Some(prop) = info.get_properties().get("advert") {
-                            if let Some(val_bytes) = prop.val() {
-                                if let Ok(val_str) = std::str::from_utf8(val_bytes) {
-                                    if let Ok(mut adv) =
-                                        serde_json::from_str::<NodeAdvertisement>(val_str)
-                                    {
-                                        adv.hostname = ip.to_string();
-                                        if adv.node_id != self.id && !seen.contains(&adv.node_id) {
-                                            seen.insert(adv.node_id.clone());
-                                            let _ = self.connect_to_peer(&adv).await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(flu) => {
-                    if matches!(flu, flume::RecvTimeoutError::Disconnected) {
-                        break;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        Ok(())
+    async fn handle_incoming(&self, stream: TcpStream, addr: SocketAddr) -> anyhow::Result<()> {
+        let mut conn = PeerConnection::from_stream(stream, "pending");
+        let peer_id = Self::recv_hello(&mut conn).await?;
+        self.send_hello(&mut conn).await?;
+        self.run_peer(conn, peer_id, addr).await
     }
 
-    async fn connect_to_peer(&self, adv: &NodeAdvertisement) -> anyhow::Result<()> {
-        let addr = format!("{}:{}", adv.hostname, adv.port);
-        info!("Connecting to peer {} at {}", adv.node_id, addr);
-        let mut conn = match PeerConnection::connect(&addr, &adv.node_id).await {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("Failed to connect to {}: {}", addr, e);
-                return Ok(());
-            }
-        };
+    async fn send_hello(&self, conn: &mut PeerConnection) -> anyhow::Result<()> {
         let hello = Message::new(
             &self.id,
             serde_json::json!({"type":"hello","node_id":self.id}),
         );
-        if let Err(e) = conn.send(&hello).await {
-            warn!("Failed hello to {}: {}", adv.node_id, e);
-            return Ok(());
-        }
-        {
-            let mut p = self.peers.lock().await;
-            p.insert(
-                adv.node_id.clone(),
-                PeerState {
-                    addr: addr
-                        .parse()
-                        .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap()),
-                    last_seen: std::time::Instant::now(),
-                },
-            );
-        }
-        info!("Connected to peer: {}", adv.node_id);
-        let tx = self.tx.clone();
-        let peers = self.peers.clone();
-        let pid = adv.node_id.clone();
-        tokio::spawn(async move {
-            loop {
-                match tokio::time::timeout(Duration::from_secs(30), conn.recv()).await {
-                    Ok(Ok(msg)) => {
-                        if msg.payload.get("type").and_then(|v| v.as_str()) == Some("heartbeat") {
-                            if let Ok(mut p) = peers.try_lock() {
-                                if let Some(peer) = p.get_mut(&pid) {
-                                    peer.last_seen = std::time::Instant::now();
-                                }
-                            }
-                            continue;
-                        }
-                        let _ = tx.send(msg);
-                    }
-                    Ok(Err(TransportError::Closed)) => break,
-                    Ok(Err(e)) => {
-                        warn!("Error from {}: {}", pid, e);
-                        break;
-                    }
-                    Err(_) => {
-                        let hb = Message::new(&pid, serde_json::json!({"type":"heartbeat"}));
-                        if conn.send(&hb).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Ok(mut p) = peers.try_lock() {
-                p.remove(&pid);
-            }
-            info!("Disconnected from peer: {}", pid);
-        });
+        tokio::time::timeout(LINK_TIMEOUT, conn.send(&hello)).await??;
         Ok(())
     }
 
-    async fn handle_incoming(
+    async fn recv_hello(conn: &mut PeerConnection) -> anyhow::Result<String> {
+        let first = conn
+            .recv_on_mesh(LINK_TIMEOUT, MAX_MESH_FRAME)
+            .await?
+            .context("legacy mesh hello deadline elapsed")?;
+        ensure!(
+            first.payload.get("type").and_then(|v| v.as_str()) == Some("hello")
+                && first.payload.get("node_id").and_then(|v| v.as_str())
+                    == Some(first.from.as_str())
+                && !first.from.is_empty(),
+            "invalid legacy mesh hello"
+        );
+        Ok(first.from)
+    }
+
+    async fn run_peer(
         &self,
-        stream: tokio::net::TcpStream,
+        mut conn: PeerConnection,
+        peer_id: String,
         addr: SocketAddr,
-    ) -> Result<(), TransportError> {
-        let peer_id = "pending".to_string();
-        let mut conn = PeerConnection::from_stream(stream, &peer_id);
-        let first = conn.recv().await?;
-        if first.payload.get("type").and_then(|v| v.as_str()) != Some("hello") {
-            return Err(TransportError::Closed);
-        }
-        let peer_id = first.from.clone();
-        let hello = Message::new(
-            &self.id,
-            serde_json::json!({"type":"hello","node_id":self.id}),
-        );
-        conn.send(&hello).await?;
-        info!("Peer connected: {} from {}", peer_id, addr);
-        {
-            let mut p = self.peers.lock().await;
-            p.insert(
-                peer_id.clone(),
-                PeerState {
-                    addr,
+    ) -> anyhow::Result<()> {
+        ensure!(peer_id != self.id, "legacy mesh cannot peer with itself");
+        match self.peers.lock().await.entry(peer_id.clone()) {
+            Entry::Occupied(_) => anyhow::bail!("legacy mesh peer ID is already connected"),
+            Entry::Vacant(entry) => {
+                entry.insert(PeerState {
                     last_seen: std::time::Instant::now(),
-                },
-            );
+                });
+            }
         }
-        let tx = self.tx.clone();
-        let peers = self.peers.clone();
-        let pid = peer_id.clone();
-        let stream_inner = conn.into_inner();
-        tokio::spawn(async move {
-            let mut conn = PeerConnection::from_stream(stream_inner, &pid);
-            loop {
-                match tokio::time::timeout(Duration::from_secs(30), conn.recv()).await {
-                    Ok(Ok(msg)) => {
-                        if msg.payload.get("type").and_then(|v| v.as_str()) == Some("heartbeat") {
-                            if let Ok(mut p) = peers.try_lock() {
-                                if let Some(peer) = p.get_mut(&pid) {
-                                    peer.last_seen = std::time::Instant::now();
-                                }
-                            }
-                            continue;
+        info!("Local peer {} connected from {}", peer_id, addr);
+        let result = self.read_peer(&mut conn, &peer_id).await;
+        self.peers.lock().await.remove(&peer_id);
+        info!("Local peer {} disconnected", peer_id);
+        result
+    }
+
+    async fn read_peer(&self, conn: &mut PeerConnection, peer_id: &str) -> anyhow::Result<()> {
+        loop {
+            match conn.recv_on_mesh(LINK_TIMEOUT, MAX_MESH_FRAME).await {
+                Ok(None) => {
+                    let heartbeat = Message::new(&self.id, serde_json::json!({"type":"heartbeat"}));
+                    tokio::time::timeout(LINK_TIMEOUT, conn.send(&heartbeat)).await??;
+                }
+                Ok(Some(msg)) => {
+                    ensure!(
+                        msg.from == peer_id,
+                        "legacy mesh peer ID changed on the connection"
+                    );
+                    if msg.payload.get("type").and_then(|v| v.as_str()) == Some("heartbeat") {
+                        if let Some(peer) = self.peers.lock().await.get_mut(peer_id) {
+                            peer.last_seen = std::time::Instant::now();
                         }
-                        let _ = tx.send(msg);
-                    }
-                    Ok(Err(TransportError::Closed)) => break,
-                    Ok(Err(e)) => {
-                        warn!("Error from {}: {}", pid, e);
-                        break;
-                    }
-                    Err(_) => {
-                        let hb = Message::new(&pid, serde_json::json!({"type":"heartbeat"}));
-                        if conn.send(&hb).await.is_err() {
-                            break;
-                        }
+                    } else {
+                        let _ = self.tx.send(msg);
                     }
                 }
+                Err(crate::transport::TransportError::Closed) => return Ok(()),
+                Err(e) => return Err(e.into()),
             }
-            if let Ok(mut p) = peers.try_lock() {
-                p.remove(&pid);
-            }
-        });
-        Ok(())
+        }
     }
 
     async fn run_gossip(&self) {
@@ -339,7 +258,7 @@ impl MeshNode {
                 Ok(msg) => {
                     if msg.from != self.id && msg.ttl > 0 {
                         let peers = self.peers.lock().await;
-                        for (id, _) in peers.iter() {
+                        for id in peers.keys() {
                             if msg.to.as_ref().map(|t| t == id).unwrap_or(true) {
                                 debug!("Would route {} to {}", msg.id, id);
                             }
@@ -360,5 +279,57 @@ impl MeshNode {
 
     pub async fn list_peers(&self) -> Vec<String> {
         self.peers.lock().await.keys().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_peer_addresses_are_local() {
+        for local in ["localhost:8080", "127.0.0.1:8080", "[::1]:8080"] {
+            assert!(parse_loopback_peer(local).unwrap().ip().is_loopback());
+        }
+        for invalid in [
+            "0.0.0.0:8080",
+            "192.0.2.1:8080",
+            "127.0.0.1:0",
+            "localhost:no-port",
+        ] {
+            assert!(parse_loopback_peer(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_nodes_exchange_their_reported_ids() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let dialer = Arc::new(MeshNode::new(0, Arc::new(ImageRegistry::new())));
+        let receiver = Arc::new(MeshNode::new(0, Arc::new(ImageRegistry::new())));
+        let outbound_node = Arc::clone(&dialer);
+        let outbound = tokio::spawn(async move { outbound_node.connect_to_peer(address).await });
+        let inbound_node = Arc::clone(&receiver);
+        let inbound = tokio::spawn(async move {
+            let (socket, address) = listener.accept().await.unwrap();
+            inbound_node.handle_incoming(socket, address).await
+        });
+
+        let outbound_peers = [receiver.id.clone()];
+        let inbound_peers = [dialer.id.clone()];
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if dialer.list_peers().await == outbound_peers
+                    && receiver.list_peers().await == inbound_peers
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        outbound.abort();
+        inbound.abort();
+        assert!(outcome.is_ok(), "local hello exchange did not complete");
     }
 }

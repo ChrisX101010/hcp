@@ -25,7 +25,8 @@
 
 #![forbid(unsafe_code)]
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey, SECRET_KEY_LENGTH};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey, SECRET_KEY_LENGTH};
+use getrandom::{rand_core::UnwrapErr, SysRng};
 
 mod trust;
 pub use trust::{TrustError, TrustStore};
@@ -78,9 +79,11 @@ pub struct NodeId(VerifyingKey);
 impl NodeId {
     /// Rebuild an identity from its 32 raw bytes (e.g. a `node_id` off the wire).
     pub fn from_bytes(bytes: &[u8; IDENTITY_LEN]) -> Result<Self, IdentityError> {
-        VerifyingKey::from_bytes(bytes)
-            .map(NodeId)
-            .map_err(|_| IdentityError::MalformedKey)
+        let key = VerifyingKey::from_bytes(bytes).map_err(|_| IdentityError::MalformedKey)?;
+        if key.is_weak() {
+            return Err(IdentityError::MalformedKey);
+        }
+        Ok(NodeId(key))
     }
 
     /// The 32-byte public key. Use this as the `node_id` / `from` / `to` field.
@@ -96,7 +99,7 @@ impl NodeId {
     ) -> Result<(), IdentityError> {
         let sig = Signature::from_bytes(signature);
         self.0
-            .verify(message, &sig)
+            .verify_strict(message, &sig)
             .map_err(|_| IdentityError::VerificationFailed)
     }
 
@@ -125,7 +128,7 @@ pub struct NodeKeypair {
 impl NodeKeypair {
     /// Generate a fresh random identity. Uses the OS CSPRNG.
     pub fn generate() -> Self {
-        let mut rng = rand_core::OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let signing = SigningKey::generate(&mut rng);
         let id = NodeId(signing.verifying_key());
         NodeKeypair { signing, id }
@@ -170,6 +173,34 @@ impl core::fmt::Debug for NodeKeypair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc8032_known_answer_keeps_identity_and_signature_compatible() {
+        // RFC 8032 section 7.1, test 1 (empty message).
+        let seed = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4,
+            0x92, 0xec, 0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
+            0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let public_key = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3,
+            0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25,
+            0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+        ];
+        let signature = [
+            0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc,
+            0x80, 0x6e, 0x82, 0x8a, 0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74,
+            0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55, 0x5f, 0xb8, 0x82, 0x15,
+            0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b,
+            0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43,
+            0x8e, 0x7a, 0x10, 0x0b,
+        ];
+        let keypair = NodeKeypair::from_secret_bytes(&seed);
+        assert_eq!(keypair.public_bytes(), public_key);
+        assert_eq!(keypair.sign(b""), signature);
+        let node = NodeId::from_bytes(&public_key).unwrap();
+        assert_eq!(node.verify(b"", &signature), Ok(()));
+    }
 
     #[test]
     fn sign_and_verify_roundtrip() {
