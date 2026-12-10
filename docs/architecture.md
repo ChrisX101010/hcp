@@ -32,6 +32,8 @@ The receiver deduplicates by the peer certificate fingerprint and job UUID withi
 
 The direct network path uses QUIC, ALPN `hcp-agent/1`, TLS 1.3, hybrid `X25519MLKEM768` key establishment and mutual certificate authentication. The client verifies the receiver's DNS name and CA. The receiver checks local enrollment for the validated leaf. Early data is disabled. The test certificates use conventional signature algorithms. Network ACLs and private key management are deployment responsibilities.
 
+On x86-64 Linux, `hcp agent tool-run` is a local entry point for [running operator-approved tools](agent-tools.md). Authorization covers the invoking OS user, tool name and executable digest. The sandbox handles only bounded streams. Its input remains outside the QUIC job schema.
+
 ## Hardware and local development
 
 | Component | Responsibility |
@@ -41,7 +43,7 @@ The direct network path uses QUIC, ALPN `hcp-agent/1`, TLS 1.3, hybrid `X25519ML
 | `hcp node start` | Loopback legacy mesh for development. Peer IDs in this path are advisory. |
 | `hcp-mesh`, `hcp-link`, `hcp-identity`, `hcp-fabric`, `hcp-admit` | Topology and path calculation, FEC, signed identities, consent, and admission components for hardware experiments. |
 
-The QUIC path addresses receivers directly. Graph routing and local legacy mesh are separate runtime paths. Native MCP support would require an adapter for MCP clients. Physical FPGA deployment, arbitrary worker isolation, scheduler integration, and payment settlement each require their own implementation and evidence.
+The QUIC path addresses receivers directly. Graph routing and local legacy mesh are separate runtime paths. Native MCP support would require an adapter for MCP clients. Physical FPGA deployment, remote dispatch of approved tools, scheduler integration, and payment settlement each require their own implementation and evidence.
 
 ## Verification
 

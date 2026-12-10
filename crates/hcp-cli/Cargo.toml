@@ -35,5 +35,8 @@ quinn = { version = "=0.11.12", default-features = false, features = ["runtime-t
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true

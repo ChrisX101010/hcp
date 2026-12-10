@@ -546,6 +546,7 @@ dependencies = [
  "hcp-protocol",
  "hcp-sim",
  "indicatif",
+ "libc",
  "quinn",
  "rusqlite",
  "rustls",
