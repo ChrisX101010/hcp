@@ -92,6 +92,31 @@ lock. The profile is a fixed diagnostic, with OS scheduling and application-leve
 reservation semantics. Arbitrary payloads, GPU execution, and FPGA deployment
 require their own execution backends and verification.
 
+To place that same compute job across separately enrolled private receivers, use
+the native placement client with a dedicated route journal.
+
+```bash
+hcp agent dispatch --journal routes.sqlite --job 90ede791-eb87-4b1c-ac36-c8fc927c02ea \
+  --ca ca.der --cert client.der --key client-key.der \
+  --node node-a.hcp.test=10.0.1.10:7443 --node node-b.hcp.test=10.0.1.11:7443
+```
+
+Review the private receiver list and enroll the client for compute on each of
+those receivers. When the first receiver explicitly rejects the reservation for
+lack of capacity, the client tries the next eligible receiver. The JSON response
+includes the selected receiver and its reply. Repeating the same command with
+the same UUID queries the recorded receiver after a disconnect or restart. See
+the [placement and recovery rules](docs/architecture.md#private-agent-execution).
+
+On the receiver, `hcp agent usage --state node.sqlite` exports a read-only JSON
+report using the operator's filesystem access. Each successful compute
+completion records one reservation unit in the same transaction as its receipt.
+The record includes the peer fingerprint, job UUID, epoch, result digest and
+fixed CPU/RAM profile. The upgraded receiver starts recording at migration time.
+These local units represent completed reservations and carry no monetary value.
+
+Use the [agent ledger recovery procedure](docs/ledger-recovery.md) for snapshots and restore.
+
 ## Roadmap
 
 | Phase | What | Status |
