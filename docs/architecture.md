@@ -8,6 +8,7 @@ HCP has a private agent execution path and a hardware tooling path. The agent pa
 | --- | --- | --- |
 | Operator | `hcp agent enroll`, `hcp agent revoke` | Authorize a CA-issued leaf certificate in the receiver's local database. Compute requires explicit `--allow-compute`. Revocation fences publication of outstanding results. |
 | Client | `hcp agent request` | Connect to a specified private endpoint. Read capacity, submit a diagnostic or compute request by UUID, or read that job's status. |
+| Placement client | `hcp agent dispatch` | Choose an operator-listed private receiver for the fixed compute job. Persist the route before submitting, and reuse it for status recovery. |
 | Receiver | `hcp agent serve` | Terminate QUIC, verify the peer and its authorization, apply request limits, and accept reservations in a local SQLite transaction. |
 | Worker | `hcp agent work [--compute]` | Claim one job under a bounded lease, run the built-in workload, and conditionally commit its receipt. A compute worker uses one thread and an 8 MiB buffer on its host. |
 
@@ -30,6 +31,8 @@ sequenceDiagram
 
 The receiver deduplicates by the peer certificate fingerprint and job UUID within its database. A client can try another node after an explicit capacity rejection. After an ambiguous disconnect, query the original receiver using the same UUID. A timeout can occur after a successful commit, and separate receivers do not share a deduplication ledger.
 
+The placement client considers up to 64 configured receivers using a bitset with a stable, job-derived starting point. Each receiver still checks the client's compute grant and admits the reservation in its own transaction. One durable journal insert authorizes a single invocation to dispatch a given job UUID. It can advance only after an authenticated capacity rejection. Repeated invocations use the same certificate, ordered receiver list and journal to query the recorded receiver. The journal records intent before any network request, so recovery can return `not_found` if a crash occurred before submission. Resolve an uncertain outcome on its recorded receiver before issuing a new job. Keep the journal and its SQLite sidecar files in a local directory writable only by the service account. Use fresh UUIDs reserved for this placement client and the same journal on every invocation for those UUIDs. The receiver allocator still owns the per-node 64-lane ready queue, leases and results.
+
 The direct network path uses QUIC, ALPN `hcp-agent/1`, TLS 1.3, hybrid `X25519MLKEM768` key establishment and mutual certificate authentication. The client verifies the receiver's DNS name and CA. The receiver checks local enrollment for the validated leaf. Early data is disabled. The test certificates use conventional signature algorithms. Network ACLs and private key management are deployment responsibilities.
 
 On x86-64 Linux, `hcp agent tool-run` is a local entry point for [running operator-approved tools](agent-tools.md). Authorization covers the invoking OS user, tool name and executable digest. The sandbox handles only bounded streams. Its input remains outside the QUIC job schema.
@@ -43,7 +46,7 @@ On x86-64 Linux, `hcp agent tool-run` is a local entry point for [running operat
 | `hcp node start` | Loopback legacy mesh for development. Peer IDs in this path are advisory. |
 | `hcp-mesh`, `hcp-link`, `hcp-identity`, `hcp-fabric`, `hcp-admit` | Topology and path calculation, FEC, signed identities, consent, and admission components for hardware experiments. |
 
-The QUIC path addresses receivers directly. Graph routing and local legacy mesh are separate runtime paths. Native MCP support would require an adapter for MCP clients. Physical FPGA deployment, remote dispatch of approved tools, scheduler integration, and payment settlement each require their own implementation and evidence.
+The QUIC path addresses receivers directly. Graph routing and local legacy mesh are separate runtime paths. Native MCP support would require an adapter for MCP clients. Physical FPGA deployment, remote dispatch of approved tools, and payment settlement each require their own implementation and evidence.
 
 ## Verification
 
