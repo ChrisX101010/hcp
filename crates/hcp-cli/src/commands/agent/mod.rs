@@ -11,11 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 mod compute;
+mod dispatch;
 mod ledger;
 mod tool_run;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod tool_sandbox;
 mod transport;
+mod usage;
 
 use ledger::{JobKind, Ledger};
 
@@ -46,6 +48,10 @@ pub enum AgentCmd {
     Request(RequestArgs),
     /// Claim and complete one local diagnostic.
     Work(WorkArgs),
+    /// Place a bounded compute job on an approved private receiver.
+    Dispatch(dispatch::DispatchArgs),
+    /// Export local records of completed compute reservations.
+    Usage(UsageArgs),
     /// Run an operator-approved local tool inside the Linux sandbox.
     ToolRun(tool_run::ToolArgs),
 }
@@ -105,6 +111,13 @@ pub struct WorkArgs {
     /// Delay this synthetic diagnostic to exercise the active lease in staging.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(..=3000))]
     diagnostic_delay_ms: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct UsageArgs {
+    /// Receiver's existing local state database.
+    #[arg(long)]
+    state: PathBuf,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -233,6 +246,10 @@ pub fn run(cmd: AgentCmd) -> Result<()> {
             };
             let outcome = if finished { "completed" } else { "fenced" };
             println!("HCP_AGENT_WORK={outcome}");
+        }
+        AgentCmd::Dispatch(args) => dispatch::run(args)?,
+        AgentCmd::Usage(args) => {
+            println!("{}", serde_json::to_string(&usage::read(&args.state)?)?);
         }
         AgentCmd::ToolRun(args) => tool_run::run(args)?,
     }

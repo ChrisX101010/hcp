@@ -1,4 +1,4 @@
-use super::{compute, PeerId, Reply};
+use super::{compute, usage, PeerId, Reply};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -101,6 +101,7 @@ impl Ledger {
                  CHECK (kind IN ('diagnostic', 'compute_v1'));",
             )?;
         }
+        usage::install(&connection)?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS agent_compute_reservations
              ON agent_jobs(expires_at) WHERE kind = 'compute_v1' AND state IN ('queued', 'running');
@@ -400,6 +401,9 @@ impl Ledger {
                 kind.name()
             ],
         )?;
+        if changed == 1 && kind == JobKind::Compute {
+            usage::record_completed(&tx, lease, &digest, now)?;
+        }
         tx.commit()?;
         Ok(changed == 1)
     }
@@ -672,6 +676,73 @@ mod tests {
             Reply::Denied
         ));
         assert!(restarted.claim(|| Ok(1002))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn consistent_snapshot_preserves_revocation_and_completed_receipts() -> Result<()> {
+        let database = TestDir::new()?;
+        let restored_database = TestDir::new()?;
+        let mut ledger = database.open()?;
+        ledger.enroll(&FIRST)?;
+        ledger.enroll_with_scope(&SECOND, true)?;
+
+        let revoked_id = Uuid::from_u128(1);
+        assert_eq!(
+            ledger.submit(&FIRST, revoked_id, || Ok(1000))?,
+            Reply::Queued
+        );
+        let revoked_lease = ledger.claim(|| Ok(1000))?.context("revoked peer's claim")?;
+        ledger.revoke(&FIRST)?;
+
+        let completed_id = Uuid::from_u128(2);
+        assert_eq!(
+            ledger.submit_compute(&SECOND, completed_id, || Ok(1001))?,
+            Reply::Queued
+        );
+        let finished_lease = ledger
+            .claim_kind(JobKind::Compute, || Ok(1001))?
+            .context("compute claim")?;
+        let digest = "a".repeat(64);
+        assert!(ledger.finish_compute(&finished_lease, digest.clone(), || Ok(1002))?);
+
+        // A SQLite snapshot includes committed changes in WAL. Keep the source
+        // connection live while exercising the restored database.
+        let snapshot = restored_database.0.join("ledger.sqlite3");
+        let snapshot = snapshot.to_str().context("snapshot path is not UTF-8")?;
+        ledger.connection.execute("VACUUM INTO ?1", [snapshot])?;
+        let mut restored = restored_database.open()?;
+        let integrity: String = restored
+            .connection
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        assert_eq!(integrity, "ok");
+
+        assert!(!restored.trusted(&FIRST)?);
+        assert!(restored.enroll(&FIRST).is_err());
+        assert_eq!(
+            restored.submit(&FIRST, revoked_id, || Ok(1003))?,
+            Reply::Denied
+        );
+        assert!(!restored.finish(&revoked_lease, || Ok(1003))?);
+        assert_eq!(
+            restored.submit_compute(&SECOND, completed_id, || Ok(1003))?,
+            Reply::ComputeCompleted {
+                epoch: finished_lease.epoch,
+                digest,
+                cpu_threads: compute::CPU_THREADS,
+                memory_bytes: compute::MEMORY_BYTES,
+            }
+        );
+        assert!(restored
+            .claim_kind(JobKind::Compute, || Ok(1003))?
+            .is_none());
+        assert!(matches!(
+            restored.capacity(&SECOND, || Ok(1003))?,
+            Reply::Capacity {
+                available: true,
+                ..
+            }
+        ));
         Ok(())
     }
 

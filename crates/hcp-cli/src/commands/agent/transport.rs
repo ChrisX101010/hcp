@@ -28,7 +28,7 @@ const CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_STREAMS: u32 = 8;
 
-fn stage_address(address: SocketAddr) -> Result<()> {
+pub(super) fn stage_address(address: SocketAddr) -> Result<()> {
     let permitted = match address.ip() {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
@@ -95,8 +95,9 @@ pub(super) fn server_endpoint(address: SocketAddr, tls: &TlsFiles) -> Result<End
     Ok(Endpoint::server(config, address)?)
 }
 
-fn client_endpoint(address: SocketAddr, tls: &TlsFiles) -> Result<Endpoint> {
+fn client_endpoint(address: SocketAddr, tls: &TlsFiles) -> Result<(Endpoint, PeerId)> {
     let (roots, cert, key) = credential_material(tls)?;
+    let local_peer = peer_id(cert.as_ref());
     let mut tls_config = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&TLS13])?
         .with_root_certificates(roots)
@@ -114,7 +115,7 @@ fn client_endpoint(address: SocketAddr, tls: &TlsFiles) -> Result<Endpoint> {
     };
     let mut endpoint = Endpoint::client(SocketAddr::new(local_ip, 0))?;
     endpoint.set_default_client_config(config);
-    Ok(endpoint)
+    Ok((endpoint, local_peer))
 }
 
 fn authenticated_peer(connection: &Connection) -> Result<PeerId> {
@@ -231,6 +232,7 @@ pub(super) async fn accept(endpoint: Endpoint, ledger: Arc<Mutex<Ledger>>) -> Re
 pub struct Client {
     endpoint: Endpoint,
     connection: Connection,
+    local_peer: PeerId,
 }
 
 impl Client {
@@ -239,7 +241,7 @@ impl Client {
         if address.port() == 0 {
             bail!("An HCP agent destination needs a nonzero port");
         }
-        let endpoint = client_endpoint(address, tls)?;
+        let (endpoint, local_peer) = client_endpoint(address, tls)?;
         let connection = timeout(HANDSHAKE_TIMEOUT, endpoint.connect(address, server_name)?)
             .await
             .context("HCP agent TLS handshake timed out")??;
@@ -247,7 +249,12 @@ impl Client {
         Ok(Self {
             endpoint,
             connection,
+            local_peer,
         })
+    }
+
+    pub(super) fn local_peer(&self) -> PeerId {
+        self.local_peer
     }
 
     pub(super) async fn close(self) {

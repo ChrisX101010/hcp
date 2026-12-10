@@ -17,7 +17,7 @@ fn openssl(dir: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn certificate(dir: &Path, name: &str) -> Result<TlsFiles> {
+pub(super) fn certificate(dir: &Path, name: &str) -> Result<TlsFiles> {
     let pem_key = format!("{name}.key");
     let csr = format!("{name}.csr");
     let der = format!("{name}.der");
@@ -77,10 +77,7 @@ fn certificate(dir: &Path, name: &str) -> Result<TlsFiles> {
     })
 }
 
-#[tokio::test]
-async fn revocation_fences_the_active_lease_and_same_quic_connection() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let dir = temp.path();
+pub(super) fn test_ca(dir: &Path) -> Result<()> {
     openssl(
         dir,
         &[
@@ -106,7 +103,14 @@ async fn revocation_fences_the_active_lease_and_same_quic_connection() -> Result
     openssl(
         dir,
         &["x509", "-in", "ca.pem", "-outform", "DER", "-out", "ca.der"],
-    )?;
+    )
+}
+
+#[tokio::test]
+async fn revocation_fences_the_active_lease_and_same_quic_connection() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    test_ca(dir)?;
     let host = certificate(dir, SERVER_NAME)?;
     let caller = certificate(dir, "hcp-agent-caller.test")?;
     let path = dir.join("test.sqlite");
