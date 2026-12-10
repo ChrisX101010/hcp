@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 mod compute;
 mod ledger;
+mod tool_run;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod tool_sandbox;
 mod transport;
 
 use ledger::{JobKind, Ledger};
@@ -43,6 +46,8 @@ pub enum AgentCmd {
     Request(RequestArgs),
     /// Claim and complete one local diagnostic.
     Work(WorkArgs),
+    /// Run an operator-approved local tool inside the Linux sandbox.
+    ToolRun(tool_run::ToolArgs),
 }
 
 #[derive(Args, Debug)]
@@ -229,6 +234,7 @@ pub fn run(cmd: AgentCmd) -> Result<()> {
             let outcome = if finished { "completed" } else { "fenced" };
             println!("HCP_AGENT_WORK={outcome}");
         }
+        AgentCmd::ToolRun(args) => tool_run::run(args)?,
     }
     Ok(())
 }
