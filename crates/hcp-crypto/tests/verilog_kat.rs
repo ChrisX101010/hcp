@@ -42,8 +42,15 @@ fn generated_rtl_passes_fips197_vectors() {
     assert!(tb.exists(), "testbench missing at {}", tb.display());
 
     let exe = dir.join("sim");
-    let compile = Command::new("iverilog")
-        .args(["-g2012", "-o"])
+    let mut compiler = Command::new("iverilog");
+    compiler.arg("-g2012");
+    if cfg!(windows) {
+        // The generated module and testbench are independent compilation
+        // units. This also avoids the driver's preprocessor shell pipeline.
+        compiler.arg("-u");
+    }
+    let compile = compiler
+        .arg("-o")
         .arg(&exe)
         .arg(&rtl)
         .arg(&tb)
@@ -56,6 +63,11 @@ fn generated_rtl_passes_fips197_vectors() {
     );
 
     let run = Command::new("vvp").arg(&exe).output().expect("run vvp");
+    assert!(
+        run.status.success(),
+        "vvp failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     let stdout = String::from_utf8_lossy(&run.stdout);
     eprintln!("{stdout}");
 

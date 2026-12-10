@@ -128,10 +128,14 @@ impl HammingGenerator {
         for (data_idx, &cw_pos) in data_positions.iter().enumerate() {
             m.assignments.push(Assignment {
                 target: format!("encoded_out[{}]", cw_pos - 1), // 0-indexed
-                expression: Expr::Slice {
-                    signal: "data_in".to_string(),
-                    high: data_idx,
-                    low: data_idx,
+                expression: if self.data_width == 1 {
+                    Expr::Signal("data_in".to_string())
+                } else {
+                    Expr::Slice {
+                        signal: "data_in".to_string(),
+                        high: data_idx,
+                        low: data_idx,
+                    }
                 },
             });
         }
@@ -185,9 +189,6 @@ impl HammingGenerator {
         m.add_output("err_uncorrectable", 1);
         m.add_output("syndrome", self.parity_bits);
 
-        // Internal: corrected codeword
-        m.signals
-            .push(Signal::wire("corrected", self.total_width - 1));
         m.signals.push(Signal::wire("overall_parity", 1));
         m.signals.push(Signal::wire("syndrome_nonzero", 1));
 
@@ -211,9 +212,9 @@ impl HammingGenerator {
         });
 
         // Step 3: Error classification
-        // syndrome=0, overall=0 → no error
-        // syndrome≠0, overall=1 → single-bit error (correctable)
-        // syndrome≠0, overall=0 → double-bit error (uncorrectable)
+        // Odd parity with zero syndrome identifies a flip in the overall
+        // parity bit. Nonzero syndromes beyond the shortened word cannot
+        // identify a correctable position.
         m.assignments.push(Assignment {
             target: "syndrome_nonzero".to_string(),
             expression: Expr::BinOp {
@@ -230,8 +231,15 @@ impl HammingGenerator {
             target: "err_correctable".to_string(),
             expression: Expr::BinOp {
                 op: BinOpKind::And,
-                left: Box::new(Expr::Signal("syndrome_nonzero".to_string())),
-                right: Box::new(Expr::Signal("overall_parity".to_string())),
+                left: Box::new(Expr::Signal("overall_parity".to_string())),
+                right: Box::new(Expr::BinOp {
+                    op: BinOpKind::Le,
+                    left: Box::new(Expr::Signal("syndrome".to_string())),
+                    right: Box::new(Expr::Literal {
+                        value: (self.total_width - 1) as u64,
+                        width: self.parity_bits,
+                    }),
+                }),
             },
         });
 
@@ -242,25 +250,40 @@ impl HammingGenerator {
                 left: Box::new(Expr::Signal("syndrome_nonzero".to_string())),
                 right: Box::new(Expr::UnOp {
                     op: UnOpKind::Not,
-                    operand: Box::new(Expr::Signal("overall_parity".to_string())),
+                    operand: Box::new(Expr::Signal("err_correctable".to_string())),
                 }),
             },
         });
 
-        // Step 4: Correct the error (flip the bit indicated by syndrome)
-        // For each bit position in the codeword, XOR with 1 if syndrome
-        // points to that position. This corrects single-bit errors.
-        // (In actual Verilog, this becomes: corrected = encoded_in ^ (1 << syndrome))
-
-        // Step 5: Extract data bits from corrected codeword
+        // A correctable parity-position error leaves every data bit intact.
+        // A correctable data-position error flips that output bit only.
         let data_positions = self.data_bit_positions();
         for (data_idx, &cw_pos) in data_positions.iter().enumerate() {
             m.assignments.push(Assignment {
-                target: format!("data_out[{}]", data_idx),
-                expression: Expr::Slice {
-                    signal: "encoded_in".to_string(), // Will be corrected version
-                    high: cw_pos - 1,
-                    low: cw_pos - 1,
+                target: if self.data_width == 1 {
+                    "data_out".to_string()
+                } else {
+                    format!("data_out[{}]", data_idx)
+                },
+                expression: Expr::BinOp {
+                    op: BinOpKind::Xor,
+                    left: Box::new(Expr::Slice {
+                        signal: "encoded_in".to_string(),
+                        high: cw_pos - 1,
+                        low: cw_pos - 1,
+                    }),
+                    right: Box::new(Expr::BinOp {
+                        op: BinOpKind::And,
+                        left: Box::new(Expr::Signal("err_correctable".to_string())),
+                        right: Box::new(Expr::BinOp {
+                            op: BinOpKind::Eq,
+                            left: Box::new(Expr::Signal("syndrome".to_string())),
+                            right: Box::new(Expr::Literal {
+                                value: cw_pos as u64,
+                                width: self.parity_bits,
+                            }),
+                        }),
+                    }),
                 },
             });
         }

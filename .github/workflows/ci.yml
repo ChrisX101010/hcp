@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     name: build + test workspace
@@ -36,15 +39,19 @@ jobs:
         run: cargo fmt --all -- --check || echo "::warning::code is not rustfmt-clean (non-blocking)"
 
       - name: Build workspace
-        run: cargo build --workspace
+        run: cargo build --workspace --locked
 
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      - name: Audit locked Rust dependencies
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --deny warnings
 
   hardware:
     name: simulate + synthesize AES core
     runs-on: ubuntu-latest
-    continue-on-error: true   # HDL tooling issues never block the main gate
     steps:
       - uses: actions/checkout@v4
       - name: Install HDL toolchain
@@ -54,9 +61,15 @@ jobs:
       - name: Simulate AES core against FIPS-197
         env:
           HCP_REQUIRE_IVERILOG: "1"
-        run: cargo test -p hcp-crypto
+        run: cargo test --locked -p hcp-crypto
       - name: Synthesize for iCE40
         run: |
-          cargo run -p hcp-crypto --example emit > /tmp/aes.sv
-          yosys -p "read_verilog -sv /tmp/aes.sv; synth_ice40 -top aes128_enc; stat" \
-            2>&1 | awk '/=== aes128_enc ===/{n++} n==2' | head -20
+          rtl_dir="$RUNNER_TEMP/hcp-aes-rtl"
+          mkdir -p "$rtl_dir"
+          cargo run --locked -p hcp-crypto --example emit > "$rtl_dir/aes.sv"
+          cd "$rtl_dir"
+          if ! yosys -p 'read_verilog -sv aes.sv; synth_ice40 -top aes128_enc; stat' > synthesis.log 2>&1; then
+            cat synthesis.log
+            exit 1
+          fi
+          tail -n 35 synthesis.log

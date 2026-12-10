@@ -21,6 +21,7 @@ const ALPN: &[u8] = b"hcp-agent/1";
 const REQUEST_BYTES: usize = 1024;
 const REPLY_BYTES: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_IDLE: Duration = Duration::from_secs(30);
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
@@ -144,11 +145,12 @@ async fn respond(
         let mut ledger = ledger
             .lock()
             .map_err(|_| anyhow::anyhow!("Ledger unavailable"))?;
-        let now = unix_millis()?;
         // The ledger checks policy for each request using the TLS identity, including reused connections.
         match request {
-            Request::Submit { id } => ledger.submit(&peer, id, now),
-            Request::Status { id } => ledger.status(&peer, id, now),
+            Request::Capacity => ledger.capacity(&peer, unix_millis),
+            Request::Submit { id } => ledger.submit(&peer, id, unix_millis),
+            Request::SubmitCompute { id } => ledger.submit_compute(&peer, id, unix_millis),
+            Request::Status { id } => ledger.status(&peer, id, unix_millis),
         }
     })
     .await??;
@@ -227,7 +229,7 @@ pub(super) async fn accept(endpoint: Endpoint, ledger: Arc<Mutex<Ledger>>) -> Re
 }
 
 pub struct Client {
-    _endpoint: Endpoint,
+    endpoint: Endpoint,
     connection: Connection,
 }
 
@@ -243,9 +245,15 @@ impl Client {
             .context("HCP agent TLS handshake timed out")??;
         authenticated_peer(&connection)?;
         Ok(Self {
-            _endpoint: endpoint,
+            endpoint,
             connection,
         })
+    }
+
+    pub(super) async fn close(self) {
+        self.endpoint.close(0u32.into(), b"request finished");
+        // Let the endpoint send CONNECTION_CLOSE before the CLI drops its runtime.
+        let _ = timeout(CLOSE_TIMEOUT, self.endpoint.wait_idle()).await;
     }
 
     pub async fn request(&self, request: &Request) -> Result<Reply> {

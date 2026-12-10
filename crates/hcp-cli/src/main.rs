@@ -76,7 +76,7 @@ fn print_banner() {
         "║     HCP — Hardware Context Protocol v{}                      ║",
         env!("CARGO_PKG_VERSION")
     );
-    println!("║     Compile → Package → Serve → Simulate → Deploy               ║");
+    println!("║     Local ECC counter demo and verified source packaging        ║");
     println!("║                                                                  ║");
     println!("║     Dedicated to the memory of Zoran Modli (1948-2020)           ║");
     println!("║     and the Galaksija movement — hardware for everyone.          ║");

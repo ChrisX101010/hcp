@@ -1,4 +1,4 @@
-use super::{PeerId, Reply};
+use super::{compute, PeerId, Reply};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -9,6 +9,21 @@ pub(super) const LEASE_MS: i64 = 10_000;
 pub(super) const JOB_TTL_MS: i64 = 60_000;
 const LANES: i64 = 64;
 const MAX_JOBS: i64 = 10_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JobKind {
+    Diagnostic,
+    Compute,
+}
+
+impl JobKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Diagnostic => "diagnostic",
+            Self::Compute => "compute_v1",
+        }
+    }
+}
 
 pub(super) struct Ledger {
     connection: Connection,
@@ -36,6 +51,9 @@ impl Ledger {
                  peer BLOB PRIMARY KEY NOT NULL CHECK (length(peer) = 32),
                  revoked INTEGER NOT NULL CHECK (revoked IN (0, 1))
              );
+             CREATE TABLE IF NOT EXISTS agent_compute_peers (
+                 peer BLOB PRIMARY KEY NOT NULL REFERENCES agent_peers(peer)
+             );
              CREATE TABLE IF NOT EXISTS agent_jobs (
                  peer BLOB NOT NULL REFERENCES agent_peers(peer),
                  id BLOB NOT NULL CHECK (length(id) = 16),
@@ -46,6 +64,7 @@ impl Ledger {
                  epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),
                  lease_until INTEGER,
                  digest TEXT,
+                 kind TEXT NOT NULL DEFAULT 'diagnostic' CHECK (kind IN ('diagnostic', 'compute_v1')),
                  PRIMARY KEY (peer, id),
                  CHECK ((state = 'running') = (lease_until IS NOT NULL)),
                  CHECK ((state = 'completed') = (digest IS NOT NULL))
@@ -69,13 +88,33 @@ impl Ledger {
              );
              INSERT INTO agent_limits (singleton, job_count)
                  SELECT 1, (SELECT count(*) FROM agent_jobs)
-                 WHERE NOT EXISTS (SELECT 1 FROM agent_limits WHERE singleton = 1);
+                 WHERE NOT EXISTS (SELECT 1 FROM agent_limits WHERE singleton = 1);",
+        )?;
+        let kind_exists = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('agent_jobs') WHERE name = 'kind')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !kind_exists {
+            connection.execute_batch(
+                "ALTER TABLE agent_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'diagnostic'
+                 CHECK (kind IN ('diagnostic', 'compute_v1'));",
+            )?;
+        }
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS agent_compute_reservations
+             ON agent_jobs(expires_at) WHERE kind = 'compute_v1' AND state IN ('queued', 'running');
              COMMIT;",
         )?;
         Ok(Self { connection })
     }
 
+    #[cfg(test)]
     pub(super) fn enroll(&mut self, peer: &PeerId) -> Result<()> {
+        self.enroll_with_scope(peer, false)
+    }
+
+    pub(super) fn enroll_with_scope(&mut self, peer: &PeerId, allow_compute: bool) -> Result<()> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -84,6 +123,18 @@ impl Ledger {
              ON CONFLICT (peer) DO NOTHING",
             [peer.as_slice()],
         )?;
+        ensure!(
+            is_trusted(&tx, peer)?,
+            "revoked peer cannot be enrolled again"
+        );
+        if allow_compute {
+            tx.execute(
+                "INSERT INTO agent_compute_peers (peer)
+                 SELECT peer FROM agent_peers WHERE peer = ?1 AND revoked = 0
+                 ON CONFLICT (peer) DO NOTHING",
+                [peer.as_slice()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -111,18 +162,80 @@ impl Ledger {
         is_trusted(&self.connection, peer)
     }
 
-    pub(super) fn submit(&mut self, peer: &PeerId, id: Uuid, now: i64) -> Result<Reply> {
+    pub(super) fn submit(
+        &mut self,
+        peer: &PeerId,
+        id: Uuid,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<Reply> {
+        self.submit_kind(peer, id, JobKind::Diagnostic, clock)
+    }
+
+    pub(super) fn submit_compute(
+        &mut self,
+        peer: &PeerId,
+        id: Uuid,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<Reply> {
+        self.submit_kind(peer, id, JobKind::Compute, clock)
+    }
+
+    pub(super) fn capacity(
+        &mut self,
+        peer: &PeerId,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<Reply> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !is_trusted(&tx, peer)? {
+        if !permits_compute(&tx, peer)? {
             return Ok(Reply::Denied);
         }
-        let now = observe_time(&tx, now)?;
+        let now = observe_time(&tx, clock()?)?;
+        let available = compute_available(&tx, now)?;
+        tx.commit()?;
+        Ok(Reply::Capacity {
+            available,
+            cpu_threads: compute::CPU_THREADS,
+            memory_bytes: compute::MEMORY_BYTES,
+        })
+    }
+
+    fn submit_kind(
+        &mut self,
+        peer: &PeerId,
+        id: Uuid,
+        kind: JobKind,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<Reply> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let authorized = match kind {
+            JobKind::Diagnostic => is_trusted(&tx, peer)?,
+            JobKind::Compute => permits_compute(&tx, peer)?,
+        };
+        if !authorized {
+            return Ok(Reply::Denied);
+        }
+        let now = observe_time(&tx, clock()?)?;
         let existing = read_job(&tx, peer, id, now)?;
         if !matches!(existing, Reply::NotFound) {
+            let stored_kind: String = tx.query_row(
+                "SELECT kind FROM agent_jobs WHERE peer = ?1 AND id = ?2",
+                params![peer.as_slice(), id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )?;
             tx.commit()?;
-            return Ok(existing);
+            return Ok(if stored_kind == kind.name() {
+                existing
+            } else {
+                Reply::Conflict
+            });
+        }
+        if kind == JobKind::Compute && !compute_available(&tx, now)? {
+            tx.commit()?;
+            return Ok(Reply::AtCapacity);
         }
         let room = tx.execute(
             "UPDATE agent_limits SET job_count = job_count + 1
@@ -137,21 +250,27 @@ impl Ledger {
             .checked_add(JOB_TTL_MS)
             .context("job deadline overflow")?;
         tx.execute(
-            "INSERT INTO agent_jobs (peer, id, lane, created_at, expires_at, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued')",
+            "INSERT INTO agent_jobs (peer, id, lane, created_at, expires_at, state, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6)",
             params![
                 peer.as_slice(),
                 id.as_bytes().as_slice(),
                 lane(id),
                 now,
-                expires_at
+                expires_at,
+                kind.name()
             ],
         )?;
         tx.commit()?;
         Ok(Reply::Queued)
     }
 
-    pub(super) fn status(&mut self, peer: &PeerId, id: Uuid, now: i64) -> Result<Reply> {
+    pub(super) fn status(
+        &mut self,
+        peer: &PeerId,
+        id: Uuid,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<Reply> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -159,17 +278,26 @@ impl Ledger {
             return Ok(Reply::Denied);
         }
         // Persist the time used to observe expiration before returning it.
-        let now = observe_time(&tx, now)?;
+        let now = observe_time(&tx, clock()?)?;
         let reply = read_job(&tx, peer, id, now)?;
         tx.commit()?;
         Ok(reply)
     }
 
-    pub(super) fn claim(&mut self, now: i64) -> Result<Option<Lease>> {
+    #[cfg(test)]
+    pub(super) fn claim(&mut self, clock: impl FnOnce() -> Result<i64>) -> Result<Option<Lease>> {
+        self.claim_kind(JobKind::Diagnostic, clock)
+    }
+
+    pub(super) fn claim_kind(
+        &mut self,
+        kind: JobKind,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<Option<Lease>> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = observe_time(&tx, now)?;
+        let now = observe_time(&tx, clock()?)?;
         tx.execute(
             "UPDATE agent_jobs SET state = 'expired', lease_until = NULL
              WHERE state IN ('queued', 'running') AND expires_at <= ?1",
@@ -185,8 +313,8 @@ impl Ledger {
             [],
             |row| row.get(0),
         )?;
-        let selected = match find_ready(&tx, next_lane)? {
-            None if next_lane != 0 => find_ready(&tx, 0)?,
+        let selected = match find_ready(&tx, next_lane, kind)? {
+            None if next_lane != 0 => find_ready(&tx, 0, kind)?,
             selected => selected,
         };
         let lease = if let Some(job) = selected {
@@ -220,27 +348,56 @@ impl Ledger {
         Ok(lease)
     }
 
-    pub(super) fn finish(&mut self, lease: &Lease, now: i64) -> Result<bool> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = observe_time(&tx, now)?;
+    pub(super) fn finish(
+        &mut self,
+        lease: &Lease,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<bool> {
         let mut digest = Sha256::new();
         digest.update(b"hcp.agent.diagnostic.digest/v1\0");
         digest.update(lease.peer);
         digest.update(lease.id.as_bytes());
-        let digest = format!("{:x}", digest.finalize());
+        self.finish_kind(
+            lease,
+            format!("{:x}", digest.finalize()),
+            JobKind::Diagnostic,
+            clock,
+        )
+    }
+
+    pub(super) fn finish_compute(
+        &mut self,
+        lease: &Lease,
+        digest: String,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<bool> {
+        self.finish_kind(lease, digest, JobKind::Compute, clock)
+    }
+
+    fn finish_kind(
+        &mut self,
+        lease: &Lease,
+        digest: String,
+        kind: JobKind,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<bool> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = observe_time(&tx, clock()?)?;
         let changed = tx.execute(
             "UPDATE agent_jobs SET state = 'completed', lease_until = NULL, digest = ?1
              WHERE peer = ?2 AND id = ?3 AND state = 'running' AND epoch = ?4
                AND lease_until > ?5 AND expires_at > ?5
+               AND kind = ?6
                AND EXISTS (SELECT 1 FROM agent_peers WHERE peer = ?2 AND revoked = 0)",
             params![
                 digest,
                 lease.peer.as_slice(),
                 lease.id.as_bytes().as_slice(),
                 lease.epoch,
-                now
+                now,
+                kind.name()
             ],
         )?;
         tx.commit()?;
@@ -260,14 +417,14 @@ struct ReadyJob {
     expires_at: i64,
 }
 
-fn find_ready(tx: &Transaction<'_>, from_lane: i64) -> Result<Option<ReadyJob>> {
+fn find_ready(tx: &Transaction<'_>, from_lane: i64, kind: JobKind) -> Result<Option<ReadyJob>> {
     tx.query_row(
         "SELECT j.peer, j.id, j.lane, j.epoch, j.expires_at
          FROM agent_jobs j JOIN agent_peers p ON j.peer = p.peer
-         WHERE j.state = 'queued' AND j.lane >= ?1 AND p.revoked = 0
+         WHERE j.state = 'queued' AND j.lane >= ?1 AND p.revoked = 0 AND j.kind = ?2
          ORDER BY j.lane, j.created_at, j.peer, j.id
          LIMIT 1",
-        [from_lane],
+        params![from_lane, kind.name()],
         |row| {
             Ok(ReadyJob {
                 peer: row.get(0)?,
@@ -314,10 +471,40 @@ fn is_trusted(connection: &Connection, peer: &PeerId) -> Result<bool> {
         .context("read agent enrollment")
 }
 
+fn permits_compute(connection: &Connection, peer: &PeerId) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM agent_compute_peers AS scope
+                JOIN agent_peers AS peers ON peers.peer = scope.peer
+                WHERE scope.peer = ?1 AND peers.revoked = 0
+             )",
+            [peer.as_slice()],
+            |row| row.get(0),
+        )
+        .context("read compute authorization")
+}
+
+fn compute_available(connection: &Connection, now: i64) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT NOT EXISTS (
+                SELECT 1 FROM agent_jobs
+                WHERE kind = 'compute_v1' AND state IN ('queued', 'running') AND expires_at > ?1
+             ) AND EXISTS (
+                SELECT 1 FROM agent_limits WHERE singleton = 1 AND job_count < ?2
+             )",
+            params![now, MAX_JOBS],
+            |row| row.get(0),
+        )
+        .context("read compute reservation")
+}
+
 fn read_job(connection: &Connection, peer: &PeerId, id: Uuid, now: i64) -> Result<Reply> {
     let state = connection
         .query_row(
-            "SELECT state, epoch, digest, expires_at FROM agent_jobs WHERE peer = ?1 AND id = ?2",
+            "SELECT state, epoch, digest, expires_at, lease_until, kind
+             FROM agent_jobs WHERE peer = ?1 AND id = ?2",
             params![peer.as_slice(), id.as_bytes().as_slice()],
             |row| {
                 Ok((
@@ -325,19 +512,28 @@ fn read_job(connection: &Connection, peer: &PeerId, id: Uuid, now: i64) -> Resul
                     row.get::<_, i64>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((state, epoch, digest, expires_at)) = state else {
+    let Some((state, epoch, digest, expires_at, lease_until, kind)) = state else {
         return Ok(Reply::NotFound);
     };
     Ok(match state.as_str() {
         "queued" | "running" if expires_at <= now => Reply::Expired,
         "queued" => Reply::Queued,
+        "running" if lease_until.is_some_and(|deadline| deadline <= now) => Reply::Queued,
         "running" => Reply::Running { epoch },
         "revoked" => Reply::Revoked,
         "expired" => Reply::Expired,
+        "completed" if kind == JobKind::Compute.name() => Reply::ComputeCompleted {
+            epoch,
+            digest: digest.context("missing completed compute digest")?,
+            cpu_threads: compute::CPU_THREADS,
+            memory_bytes: compute::MEMORY_BYTES,
+        },
         "completed" => Reply::Completed {
             epoch,
             digest: digest.context("missing completed job digest")?,
@@ -378,16 +574,81 @@ mod tests {
     }
 
     #[test]
+    fn transaction_samples_time_with_the_write_lock_held() -> Result<()> {
+        let database = TestDir::new()?;
+        let mut writer = database.open()?;
+        let observer = database.open()?;
+        observer.connection.busy_timeout(Duration::ZERO)?;
+        writer.enroll(&FIRST)?;
+
+        let id = Uuid::from_u128(1);
+        let reply = writer.submit(&FIRST, id, || {
+            let error = observer
+                .connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect_err("ledger callback must run with the write lock held");
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            Ok(1000)
+        })?;
+        assert!(matches!(reply, Reply::Queued));
+        Ok(())
+    }
+
+    #[test]
+    fn compute_reservation_expires_and_stale_worker_cannot_finish() -> Result<()> {
+        let database = TestDir::new()?;
+        let mut ledger = database.open()?;
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        ledger.enroll(&FIRST)?;
+        assert_eq!(
+            ledger.submit_compute(&FIRST, first, || Ok(1000))?,
+            Reply::Denied
+        );
+        ledger.enroll_with_scope(&FIRST, true)?;
+        assert_eq!(
+            ledger.submit_compute(&FIRST, first, || Ok(1000))?,
+            Reply::Queued
+        );
+        assert_eq!(
+            ledger.submit_compute(&FIRST, second, || Ok(1000))?,
+            Reply::AtCapacity
+        );
+        assert!(ledger.claim(|| Ok(1000))?.is_none());
+        let lease = ledger
+            .claim_kind(JobKind::Compute, || Ok(1000))?
+            .context("compute lease")?;
+        assert!(!ledger.finish(&lease, || Ok(1000))?);
+        let expired = 1000 + JOB_TTL_MS;
+        assert_eq!(
+            ledger.submit_compute(&FIRST, first, || Ok(expired))?,
+            Reply::Expired
+        );
+        assert_eq!(
+            ledger.submit_compute(&FIRST, second, || Ok(expired))?,
+            Reply::Queued
+        );
+        assert!(!ledger.finish_compute(&lease, "a".repeat(64), || Ok(expired))?);
+        Ok(())
+    }
+
+    #[test]
     fn revoked_while_running_and_reopen_preserves_revocation() -> Result<()> {
         let database = TestDir::new()?;
         let mut worker = database.open()?;
         let mut admin = database.open()?;
         admin.enroll(&FIRST)?;
         let id = Uuid::from_u128(1);
-        assert!(matches!(worker.submit(&FIRST, id, 1000)?, Reply::Queued));
-        let lease = worker.claim(1000)?.context("job was not claimed")?;
         assert!(matches!(
-            worker.status(&FIRST, id, 1000)?,
+            worker.submit(&FIRST, id, || Ok(1000))?,
+            Reply::Queued
+        ));
+        let lease = worker.claim(|| Ok(1000))?.context("job was not claimed")?;
+        assert!(matches!(
+            worker.status(&FIRST, id, || Ok(1000))?,
             Reply::Running { epoch: 1 }
         ));
         admin.revoke(&FIRST)?;
@@ -395,16 +656,22 @@ mod tests {
             read_job(&worker.connection, &FIRST, id, 1001)?,
             Reply::Revoked
         ));
-        assert!(!worker.finish(&lease, 1001)?);
+        assert!(!worker.finish(&lease, || Ok(1001))?);
         drop(worker);
         drop(admin);
 
         let mut restarted = database.open()?;
-        restarted.enroll(&FIRST)?;
+        assert!(restarted.enroll_with_scope(&FIRST, true).is_err());
         assert!(!restarted.trusted(&FIRST)?);
-        assert!(matches!(restarted.status(&FIRST, id, 1002)?, Reply::Denied));
-        assert!(matches!(restarted.submit(&FIRST, id, 1002)?, Reply::Denied));
-        assert!(restarted.claim(1002)?.is_none());
+        assert!(matches!(
+            restarted.status(&FIRST, id, || Ok(1002))?,
+            Reply::Denied
+        ));
+        assert!(matches!(
+            restarted.submit(&FIRST, id, || Ok(1002))?,
+            Reply::Denied
+        ));
+        assert!(restarted.claim(|| Ok(1002))?.is_none());
         Ok(())
     }
 
@@ -414,21 +681,27 @@ mod tests {
         let mut ledger = database.open()?;
         ledger.enroll(&FIRST)?;
         let id = Uuid::from_u128(1);
-        ledger.submit(&FIRST, id, 1000)?;
-        let first = ledger.claim(1000)?.context("initial lease")?;
+        ledger.submit(&FIRST, id, || Ok(1000))?;
+        let first = ledger.claim(|| Ok(1000))?.context("initial lease")?;
         assert_eq!(first.epoch, 1);
-        assert!(ledger.claim(1000 + LEASE_MS - 1)?.is_none());
+        assert!(ledger.claim(|| Ok(1000 + LEASE_MS - 1))?.is_none());
         drop(ledger);
 
         let mut restarted = database.open()?;
-        let second = restarted.claim(1000 + LEASE_MS)?.context("retry lease")?;
+        assert!(matches!(
+            restarted.status(&FIRST, id, || Ok(1000 + LEASE_MS))?,
+            Reply::Queued
+        ));
+        let second = restarted
+            .claim(|| Ok(1000 + LEASE_MS))?
+            .context("retry lease")?;
         assert_eq!(second.id, first.id);
         assert_eq!(second.epoch, 2);
-        assert!(!restarted.finish(&first, 1000)?);
-        assert!(restarted.finish(&second, 1000 + LEASE_MS)?);
-        assert!(!restarted.finish(&second, 1000 + LEASE_MS)?);
+        assert!(!restarted.finish(&first, || Ok(1000))?);
+        assert!(restarted.finish(&second, || Ok(1000 + LEASE_MS))?);
+        assert!(!restarted.finish(&second, || Ok(1000 + LEASE_MS))?);
         assert!(
-            matches!(restarted.status(&FIRST, id, 1000 + LEASE_MS)?, Reply::Completed { epoch: 2, digest } if digest.len() == 64)
+            matches!(restarted.status(&FIRST, id, || Ok(1000 + LEASE_MS))?, Reply::Completed { epoch: 2, digest } if digest.len() == 64)
         );
         Ok(())
     }
@@ -439,22 +712,40 @@ mod tests {
         let mut ledger = database.open()?;
         let id = Uuid::from_u128(1);
         ledger.enroll(&FIRST)?;
-        assert!(matches!(ledger.submit(&SECOND, id, 1000)?, Reply::Denied));
-        ledger.enroll(&SECOND)?;
-        assert!(matches!(ledger.submit(&FIRST, id, 1000)?, Reply::Queued));
-        assert!(matches!(ledger.status(&SECOND, id, 1000)?, Reply::NotFound));
-        assert!(matches!(ledger.submit(&FIRST, id, 1000)?, Reply::Queued));
-        let first = ledger.claim(1000)?.context("first owner's job")?;
-        assert_eq!(first.peer, FIRST);
-        assert!(ledger.finish(&first, 1000)?);
         assert!(matches!(
-            ledger.submit(&FIRST, id, 1000)?,
+            ledger.submit(&SECOND, id, || Ok(1000))?,
+            Reply::Denied
+        ));
+        ledger.enroll(&SECOND)?;
+        assert!(matches!(
+            ledger.submit(&FIRST, id, || Ok(1000))?,
+            Reply::Queued
+        ));
+        assert!(matches!(
+            ledger.status(&SECOND, id, || Ok(1000))?,
+            Reply::NotFound
+        ));
+        assert!(matches!(
+            ledger.submit(&FIRST, id, || Ok(1000))?,
+            Reply::Queued
+        ));
+        let first = ledger.claim(|| Ok(1000))?.context("first owner's job")?;
+        assert_eq!(first.peer, FIRST);
+        assert!(ledger.finish(&first, || Ok(1000))?);
+        assert!(matches!(
+            ledger.submit(&FIRST, id, || Ok(1000))?,
             Reply::Completed { epoch: 1, .. }
         ));
-        assert!(ledger.claim(1000)?.is_none());
-        assert!(matches!(ledger.submit(&SECOND, id, 1000)?, Reply::Queued));
+        assert!(ledger.claim(|| Ok(1000))?.is_none());
+        assert!(matches!(
+            ledger.submit(&SECOND, id, || Ok(1000))?,
+            Reply::Queued
+        ));
         assert_eq!(
-            ledger.claim(1000)?.context("second owner's job")?.peer,
+            ledger
+                .claim(|| Ok(1000))?
+                .context("second owner's job")?
+                .peer,
             SECOND
         );
         Ok(())
@@ -466,16 +757,19 @@ mod tests {
         let mut ledger = database.open()?;
         ledger.enroll(&FIRST)?;
         let id = Uuid::from_u128(1);
-        ledger.submit(&FIRST, id, 1000)?;
+        ledger.submit(&FIRST, id, || Ok(1000))?;
         assert!(matches!(
-            ledger.status(&FIRST, id, 1000 + JOB_TTL_MS)?,
+            ledger.status(&FIRST, id, || Ok(1000 + JOB_TTL_MS))?,
             Reply::Expired
         ));
         drop(ledger);
 
         let mut restarted = database.open()?;
-        assert!(matches!(restarted.submit(&FIRST, id, 1)?, Reply::Expired));
-        assert!(restarted.claim(1)?.is_none());
+        assert!(matches!(
+            restarted.submit(&FIRST, id, || Ok(1))?,
+            Reply::Expired
+        ));
+        assert!(restarted.claim(|| Ok(1))?.is_none());
         Ok(())
     }
 
@@ -483,28 +777,52 @@ mod tests {
     fn full_ledger_retains_duplicates_without_admitting_new_ids() -> Result<()> {
         let database = TestDir::new()?;
         let mut ledger = database.open()?;
-        ledger.enroll(&FIRST)?;
+        ledger.enroll_with_scope(&FIRST, true)?;
         ledger.connection.execute(
             "UPDATE agent_limits SET job_count = ?1 WHERE singleton = 1",
             [MAX_JOBS - 1],
         )?;
         let first = Uuid::from_u128(1);
         let second = Uuid::from_u128(2);
-        assert!(matches!(ledger.submit(&FIRST, first, 1000)?, Reply::Queued));
         assert!(matches!(
-            ledger.submit(&FIRST, second, 1000)?,
+            ledger.capacity(&FIRST, || Ok(1000))?,
+            Reply::Capacity {
+                available: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ledger.submit(&FIRST, first, || Ok(1000))?,
+            Reply::Queued
+        ));
+        assert!(matches!(
+            ledger.capacity(&FIRST, || Ok(1000))?,
+            Reply::Capacity {
+                available: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            ledger.submit_compute(&FIRST, second, || Ok(1000))?,
+            Reply::AtCapacity
+        );
+        assert!(matches!(
+            ledger.submit(&FIRST, second, || Ok(1000))?,
             Reply::AtCapacity
         ));
-        assert!(matches!(ledger.submit(&FIRST, first, 1000)?, Reply::Queued));
+        assert!(matches!(
+            ledger.submit(&FIRST, first, || Ok(1000))?,
+            Reply::Queued
+        ));
         drop(ledger);
 
         let mut restarted = database.open()?;
         assert!(matches!(
-            restarted.submit(&FIRST, first, 1000 + JOB_TTL_MS)?,
+            restarted.submit(&FIRST, first, || Ok(1000 + JOB_TTL_MS))?,
             Reply::Expired
         ));
         assert!(matches!(
-            restarted.submit(&FIRST, second, 1000 + JOB_TTL_MS)?,
+            restarted.submit(&FIRST, second, || Ok(1000 + JOB_TTL_MS))?,
             Reply::AtCapacity
         ));
         Ok(())
@@ -518,7 +836,7 @@ mod tests {
         sender.enroll(&FIRST)?;
         let first = Uuid::from_u128(1);
         let hot_lane = lane(first);
-        sender.submit(&FIRST, first, 1000)?;
+        sender.submit(&FIRST, first, || Ok(1000))?;
         let hot_jobs: Vec<_> = (2..8192)
             .map(Uuid::from_u128)
             .filter(|id| lane(*id) == hot_lane)
@@ -526,16 +844,16 @@ mod tests {
             .collect();
         assert_eq!(hot_jobs.len(), 20);
         for id in hot_jobs {
-            sender.submit(&FIRST, id, 1000)?;
+            sender.submit(&FIRST, id, || Ok(1000))?;
         }
-        let initial = worker.claim(1000)?.context("initial hot job")?;
+        let initial = worker.claim(|| Ok(1000))?.context("initial hot job")?;
         assert_eq!(lane(initial.id), hot_lane);
         let cold = (8192..16384)
             .map(Uuid::from_u128)
             .find(|id| lane(*id) != hot_lane)
             .context("cold lane ID")?;
-        sender.submit(&FIRST, cold, 1000)?;
-        assert_eq!(worker.claim(1000)?.context("cold job")?.id, cold);
+        sender.submit(&FIRST, cold, || Ok(1000))?;
+        assert_eq!(worker.claim(|| Ok(1000))?.context("cold job")?.id, cold);
         Ok(())
     }
 }

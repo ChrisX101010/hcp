@@ -129,11 +129,11 @@ async fn revocation_fences_the_active_lease_and_same_quic_connection() -> Result
         assert_eq!(client.request(&submit).await?, Reply::Queued);
         assert_eq!(client.request(&submit).await?, Reply::Queued);
         let lease = admin
-            .claim(unix_millis()?)?
+            .claim(unix_millis)?
             .context("expected a queued lease")?;
         assert_eq!(client.request(&status).await?, Reply::Running { epoch: 1 });
         admin.revoke(&peer)?;
-        assert!(!admin.finish(&lease, unix_millis()?)?);
+        assert!(!admin.finish(&lease, unix_millis)?);
         assert_eq!(client.request(&status).await?, Reply::Denied);
         assert_eq!(client.request(&submit).await?, Reply::Denied);
         assert!(!Ledger::open(&path)?.trusted(&peer)?);

@@ -1,38 +1,27 @@
 use anyhow::Result;
 use clap::Args;
 
-/// Compile HDL source with ECC protection
+/// Emit the built-in hardware counter with Hamming SEC-DED protection.
 #[derive(Args, Debug)]
 pub struct CompileCmd {
-    /// Input HDL file (Rust module definition or Verilog)
+    /// External source file (currently unsupported).
     #[arg(short, long)]
     pub input: Option<String>,
 
-    /// ECC scheme: hamming-sec-ded, bch, reed-solomon
+    /// ECC scheme for the built-in counter.
     #[arg(short, long, default_value = "hamming-sec-ded")]
     pub ecc: String,
 
-    /// Target bit-width for ECC encoding
+    /// Data width of the counter (1 to 64 bits).
     #[arg(short, long, default_value = "8")]
     pub width: usize,
-
-    /// Output Verilog file
-    #[arg(short, long)]
-    pub output: Option<String>,
 }
 
 pub fn run(cmd: CompileCmd, output_dir: &str) -> Result<()> {
-    tracing::info!("Compiling with ECC scheme: {}", cmd.ecc);
-
-    // Delegate to hcp-hdl crate
     let result = hcp_hdl::compile(cmd.input.as_deref(), &cmd.ecc, cmd.width, output_dir)?;
-
     println!(
-        "✓ Compiled {} → {} (ECC overhead: {:.1}%)",
-        cmd.input.as_deref().unwrap_or("inline module"),
-        result.verilog_path,
-        result.ecc_overhead_pct
+        "Compiled built-in counter_ecc to {} (ECC overhead: {:.1}%)",
+        result.verilog_path, result.ecc_overhead_pct
     );
-
     Ok(())
 }

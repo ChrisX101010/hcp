@@ -1,60 +1,18 @@
 # HCP — Hardware Context Protocol
 
-**Ship hardware designs anywhere, run them on fabric you trust.**
+HCP combines local hardware design tooling with a private staging path for
+authorized agent jobs. The candidate implements bounded CPU/RAM diagnostics
+across authenticated QUIC endpoints. Hardware compilation, packaging,
+encryption, FEC, topology and FPGA admission can be tested as separate components.
 
-HCP is a hardware-software co-design framework and a consent-based protocol for
-sharing reconfigurable fabric across a network. You write hardware in Rust; the
-compiler generates synthesizable Verilog with error correction baked in;
-designs are packaged as content-addressed images, encrypted, framed to survive
-lossy radio links, and placed — only by consent — on remote FPGA fabric.
-
-Dedicated to Zoran Modli, who broadcast software over FM radio from Belgrade in
-1983. HCP does the same thing with *hardware*.
-
----
-
-## The one-line pitch
-
-> **SatNOGS coordinates ground stations that share radio observations. HCP
-> coordinates nodes that share reconfigurable hardware** — shipping
-> FEC-protected, encrypted, signed designs over any link, so a design compiled
-> on your laptop can run on fabric across the room or across the world.
-
-Remote FPGA execution exists (AWS F1, Microsoft Catapult) — but it's
-proprietary and datacenter-locked. HCP is the **open, self-hostable,
-transport-agnostic, consent-based** version. Nobody else offers "npm-for-circuits
-that runs over any radio, survives bad links, and shares fabric by consent."
-
-## Why now
-
-Published security research on FPGA-as-a-Service (IACR ePrint 2021/746, *Remote
-Exploitation of FaaS Platforms*) shows the core hazard of sharing fabric: a
-hostile partial-reconfiguration bitstream can attack the host. Cloud FaaS trusts
-"the customer paid." HCP's trust model is fundamentally different and directly
-answers that gap: **identity + integrity + consent + admission control** at
-every step.
-
----
+HCP is dedicated to Zoran Modli, who broadcast software over FM radio from
+Belgrade in 1983.
 
 ## Architecture
 
-```
-   write hardware in Rust
-        │  hcp-core / hcp-hdl / hcp-ecc   compile → Verilog, ECC baked in
-        ▼
-   hcp-package        content-addressed OCI image + hcp.json manifest
-        │  hcp-gcm    encrypt + authenticate (AES-128-GCM, image bound to digest)
-        │  hcp-link   Reed-Solomon FEC frames — survive a lossy radio link
-        │  <transport>  BLE / LoRa / WiFi / serial actually moves the bytes
-        ▼
-   remote node
-        │  hcp-identity   verify who signed the offer (Ed25519)
-        │  hcp-fabric     consent handshake: advertise → offer → decide
-        │  hcp-admit      host policy gate: resources, class, allow/denylist
-        │  hcp-mesh       live map: who's online, who can host, best route
-        ▼
-   design runs on trusted fabric
-```
+The [architecture guide](docs/architecture.md) describes the operator, client,
+receiver and worker, the transport and state boundaries, and the separate
+hardware and legacy mesh paths.
 
 ## Crates
 
@@ -68,37 +26,26 @@ every step.
 | `hcp-identity` | Ed25519 node identity + trust store | signed-offer round trips |
 | `hcp-fabric` | Consent-based capability / offer / decision protocol | 22 protocol tests |
 | `hcp-link` | Reed-Solomon FEC framing for lossy links | exhaustive loss-recovery |
-| `hcp-mesh` | Consent-only mesh map, topology, quality-weighted routing | 14 topology tests |
+| `hcp-mesh` | Consent-based topology model and path calculation | 14 topology tests |
 | `hcp-admit` | Bitstream admission control (the FaaS-security gap) | 9 policy tests |
 
-Every cryptographic and coding component is checked against published standard
-test vectors, not just self-consistency — the same rigor the `nsacyber` projects
-model (reproducible, verifiable, signed).
+## Release candidate
 
-## What makes it original
-
-1. **Transport-agnostic by design.** The control plane is tiny (a capability
-   advertisement is 73 bytes) because HCP ships *designs*, not data streams — so
-   it rides WiFi, BLE, LoRa, even 280-baud FM, exactly like Ventilator 202.
-2. **Integrity everywhere.** ECC in every signal (hardware), Reed-Solomon across
-   frames (link), GCM tag per message (transport), SHA-256 per image (identity).
-   Built for bad links, not perfect datacenter fabric.
-3. **Consent is structural, not bolted on.** A node is only ever a placement
-   target if it *advertised* capacity and *accepted* a *signed* offer that
-   *passed its own admission policy*. There is no discover-and-commandeer path.
+See the [0.5.0-rc.1 notes](docs/release-0.5.0-rc.1.md) for the changes and
+verification scope.
 
 ## Quick start
 
 ```bash
-cargo build --workspace
-cargo test  --workspace          # standard-vector-verified crypto + FEC + protocol
+cargo build --locked --workspace
+cargo test --locked --workspace
 
 # See the pieces work:
 cargo run -p hcp-crypto --example emit          # generate the AES core
 cargo run -p hcp-gcm    --example encrypt_image # encrypt a design, bound to its digest
 cargo run -p hcp-link   --example lossy_link    # ship it over a 25%-loss link
 cargo run -p hcp-identity --example paired_handshake  # signed placement, spoof rejected
-cargo run -p hcp-mesh   --example mesh_map      # live fleet map + routing
+cargo run -p hcp-mesh   --example mesh_map      # simulated topology and routing
 ```
 
 Optional hardware verification (needs `iverilog` + `yosys`):
@@ -108,13 +55,50 @@ just aes-sim     # simulate the AES core against FIPS-197
 just aes-synth   # synthesize for iCE40, print resource usage
 ```
 
+### Bounded agent compute on a private node
+
+Use separate CA-issued certificates for the receiver and each client. Keep the
+state database, its sidecar files, and the receiver key in a directory writable
+only by the local operator. The loopback example assumes the receiver certificate
+has the DNS name `node.hcp.test`.
+
+```bash
+# Receiver: explicitly permit one client to reserve the compute slot.
+hcp agent enroll --state node.sqlite --peer-cert client.der --allow-compute
+hcp agent serve --state node.sqlite --bind 127.0.0.1:7443 \
+  --ca ca.der --cert node.der --key node-key.der
+
+# Client: query authenticated capacity and place a job on that receiver.
+hcp agent request --address 127.0.0.1:7443 --server-name node.hcp.test \
+  --ca ca.der --cert client.der --key client-key.der --op capacity
+hcp agent request --address 127.0.0.1:7443 --server-name node.hcp.test \
+  --ca ca.der --cert client.der --key client-key.der \
+  --op submit-compute --job 7f2bc040-b705-4ce3-93e2-b07c174003fc
+
+# Receiver: process one approved job with the built-in workload.
+hcp agent work --state node.sqlite --compute
+
+# Client: read the result of the same job.
+hcp agent request --address 127.0.0.1:7443 --server-name node.hcp.test \
+  --ca ca.der --cert client.der --key client-key.der \
+  --op status --job 7f2bc040-b705-4ce3-93e2-b07c174003fc
+```
+
+This profile processes an 8 MiB buffer on one worker thread. The receiver admits
+one outstanding compute reservation per state database. A completed receipt
+includes the digest and profile. The authenticated status query and an identical
+resubmission return that same receipt. Compute workers share a receiver-local file
+lock. The profile is a fixed diagnostic, with OS scheduling and application-level
+reservation semantics. Arbitrary payloads, GPU execution, and FPGA deployment
+require their own execution backends and verification.
+
 ## Roadmap
 
 | Phase | What | Status |
 | --- | --- | --- |
 | 1–3 | HDL compiler, ECC pass, OCI images, JSON-RPC server | ✅ done |
 | 4 | Crypto + identity + AEAD (`hcp-crypto`, `hcp-gcm`, `hcp-identity`) | ✅ done |
-| 5 | Fabric sharing + FEC transport + mesh (`hcp-fabric`, `hcp-link`, `hcp-mesh`) | ✅ done |
+| 5 | Fabric consent + FEC framing + topology modeling (`hcp-fabric`, `hcp-link`, `hcp-mesh`) | ✅ done |
 | 6 | Admission control (`hcp-admit`) | ✅ done |
 | 7 | Real transports (BLE / LoRa via GNU Radio / URH); placement executor (Verilator) | next |
 | 8 | `crypto_pass` into `hcp-hdl` (`#[encrypt(Aes128)]` like `#[ecc(...)]`) | planned |
@@ -129,13 +113,13 @@ decade before the web.
 
 | 1983 Belgrade | 2026 HCP |
 | --- | --- |
-| Software as FSK audio over FM | Hardware as content-addressed images over any link |
+| Software as FSK audio over FM | Content-addressed hardware designs |
 | 280 bits/second | Enough — because we ship designs, not streams |
-| No error correction | ECC + FEC + AEAD at every layer |
+| No error correction | Separate ECC, FEC and AEAD components |
 | Tape recorder as download client | `hcp pull`, signed and verified |
 | Listeners modify and re-broadcast | Git-style versioning + consent-based mesh |
 
-The principle is identical: encode instructions, transmit through a medium,
+The hardware design goal follows the same principle: encode instructions, transmit through a medium,
 rebuild functional computation on the receiver. Modli sent software that tells
 hardware what to do. HCP sends the hardware definitions themselves.
 

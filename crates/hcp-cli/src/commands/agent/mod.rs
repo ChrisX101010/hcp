@@ -1,4 +1,4 @@
-//! Explicitly enrolled HCP peers can queue a bounded local diagnostic.
+//! Enrolled HCP peers can queue diagnostics and explicitly approved compute work.
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+mod compute;
 mod ledger;
 mod transport;
 
-use ledger::Ledger;
+use ledger::{JobKind, Ledger};
 
 type PeerId = [u8; 32];
 
@@ -61,6 +62,9 @@ pub struct PeerArgs {
     /// The peer leaf certificate in DER format.
     #[arg(long)]
     peer_cert: PathBuf,
+    /// Grant compute admission as well as ordinary diagnostic access.
+    #[arg(long)]
+    allow_compute: bool,
 }
 
 #[derive(Args, Debug)]
@@ -73,14 +77,16 @@ pub struct RequestArgs {
     #[command(flatten)]
     tls: TlsFiles,
     #[arg(long)]
-    job: Uuid,
+    job: Option<Uuid>,
     #[arg(long, value_enum)]
     op: Operation,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Operation {
+    Capacity,
     Submit,
+    SubmitCompute,
     Status,
 }
 
@@ -88,6 +94,9 @@ enum Operation {
 pub struct WorkArgs {
     #[arg(long)]
     state: PathBuf,
+    /// Run one approved fixed CPU/RAM workload instead of a diagnostic.
+    #[arg(long)]
+    compute: bool,
     /// Delay this synthetic diagnostic to exercise the active lease in staging.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(..=3000))]
     diagnostic_delay_ms: u64,
@@ -96,7 +105,9 @@ pub struct WorkArgs {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Capacity,
     Submit { id: Uuid },
+    SubmitCompute { id: Uuid },
     Status { id: Uuid },
 }
 
@@ -105,12 +116,29 @@ enum Request {
 enum Reply {
     Denied,
     AtCapacity,
+    Conflict,
+    Capacity {
+        available: bool,
+        cpu_threads: u8,
+        memory_bytes: usize,
+    },
     NotFound,
     Queued,
-    Running { epoch: i64 },
+    Running {
+        epoch: i64,
+    },
     Revoked,
     Expired,
-    Completed { epoch: i64, digest: String },
+    Completed {
+        epoch: i64,
+        digest: String,
+    },
+    ComputeCompleted {
+        epoch: i64,
+        digest: String,
+        cpu_threads: u8,
+        memory_bytes: usize,
+    },
 }
 
 fn unix_millis() -> Result<i64> {
@@ -126,9 +154,12 @@ fn peer_id(cert_der: &[u8]) -> PeerId {
 }
 
 fn read_peer_id(path: &Path) -> Result<PeerId> {
-    let cert = std::fs::read(path).context("read peer's DER leaf certificate")?;
-    anyhow::ensure!(!cert.is_empty(), "peer certificate file is empty");
-    Ok(peer_id(&cert))
+    let cert = rustls::pki_types::CertificateDer::from(
+        std::fs::read(path).context("read peer's DER leaf certificate")?,
+    );
+    rustls::server::ParsedCertificate::try_from(&cert)
+        .context("parse peer's DER leaf certificate")?;
+    Ok(peer_id(cert.as_ref()))
 }
 
 pub fn run(cmd: AgentCmd) -> Result<()> {
@@ -140,37 +171,62 @@ pub fn run(cmd: AgentCmd) -> Result<()> {
         }
         AgentCmd::Enroll(args) => {
             let peer = read_peer_id(&args.peer_cert)?;
-            Ledger::open(&args.state)?.enroll(&peer)?;
+            Ledger::open(&args.state)?.enroll_with_scope(&peer, args.allow_compute)?;
         }
         AgentCmd::Revoke(args) => {
+            anyhow::ensure!(
+                !args.allow_compute,
+                "--allow-compute is only valid for enroll"
+            );
             let peer = read_peer_id(&args.peer_cert)?;
             Ledger::open(&args.state)?.revoke(&peer)?;
         }
         AgentCmd::Request(args) => {
-            let request = match args.op {
-                Operation::Submit => Request::Submit { id: args.job },
-                Operation::Status => Request::Status { id: args.job },
+            let request = match (args.op, args.job) {
+                (Operation::Capacity, None) => Request::Capacity,
+                (Operation::Capacity, Some(_)) => anyhow::bail!("capacity does not take --job"),
+                (Operation::Submit, Some(id)) => Request::Submit { id },
+                (Operation::SubmitCompute, Some(id)) => Request::SubmitCompute { id },
+                (Operation::Status, Some(id)) => Request::Status { id },
+                (_, None) => anyhow::bail!("this operation requires --job"),
             };
             let reply = tokio::runtime::Runtime::new()?.block_on(async {
                 let client =
                     transport::Client::connect(args.address, &args.server_name, &args.tls).await?;
-                client.request(&request).await
+                let reply = client.request(&request).await;
+                client.close().await;
+                reply
             })?;
             println!("{}", serde_json::to_string(&reply)?);
         }
         AgentCmd::Work(args) => {
             let mut ledger = Ledger::open(&args.state)?;
-            let Some(lease) = ledger.claim(unix_millis()?)? else {
+            let (kind, _worker_slot) = if args.compute {
+                let Some(slot) = compute::try_worker_slot(&args.state)? else {
+                    println!("HCP_AGENT_WORK=busy");
+                    return Ok(());
+                };
+                (JobKind::Compute, Some(slot))
+            } else {
+                (JobKind::Diagnostic, None)
+            };
+            let Some(lease) = ledger.claim_kind(kind, unix_millis)? else {
                 println!("HCP_AGENT_WORK=idle");
                 return Ok(());
             };
             println!("HCP_AGENT_CLAIMED={}", lease.id);
-            std::thread::sleep(Duration::from_millis(args.diagnostic_delay_ms));
-            let outcome = if ledger.finish(&lease, unix_millis()?)? {
-                "completed"
-            } else {
-                "fenced"
+            let delay = Duration::from_millis(args.diagnostic_delay_ms);
+            let finished = match kind {
+                JobKind::Diagnostic => {
+                    std::thread::sleep(delay);
+                    ledger.finish(&lease, unix_millis)?
+                }
+                JobKind::Compute => {
+                    let digest = compute::execute(&lease, delay)?;
+                    ledger.finish_compute(&lease, digest, unix_millis)?
+                }
             };
+            let outcome = if finished { "completed" } else { "fenced" };
             println!("HCP_AGENT_WORK={outcome}");
         }
     }
