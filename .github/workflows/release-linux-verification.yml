@@ -119,6 +119,30 @@ jobs:
             --repo "$GITHUB_WORKSPACE" --lockfile "$GITHUB_WORKSPACE/Cargo.lock" \
             --binary "$binary" --expected-binary-sha256 "$binary_sha" \
             --report "$RUNNER_TEMP/hcp-loopback.json"
+          timeout --signal=INT --kill-after=10s 180s python3 -B docs/HCP_Compute_Verify.py \
+            --binary "$binary" --verifier docs/HCP_Rust_Stage_Verify.py \
+            --report "$RUNNER_TEMP/hcp-compute-loopback.json"
+          timeout --signal=INT --kill-after=10s 300s python3 -B docs/HCP_Loopback_Load.py \
+            --binary "$binary" --verifier docs/HCP_Rust_Stage_Verify.py --waves 24 \
+            --report "$RUNNER_TEMP/hcp-load-loopback.json"
+          python3 - "$binary_sha" "$RUNNER_TEMP" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          expected_sha, temp_dir = sys.argv[1:]
+          root = Path(temp_dir)
+          compute = json.loads((root / "hcp-compute-loopback.json").read_bytes())
+          load = json.loads((root / "hcp-load-loopback.json").read_bytes())
+          for report in (compute, load):
+              assert report["result"] == "PASS"
+              assert report["binary_sha256"] == expected_sha
+          assert compute["temporary_test_state_removed"] is True
+          assert len(compute["checks"]) == 7 and set(compute["checks"].values()) == {"PASS"}
+          assert len(load["wave_seconds"]) == 24
+          assert load["distinct_completed_jobs"] == 193
+          assert load["replays_before_execution"] == load["replays_after_execution"] == 192
+          PY
 
           if sudo test -e /etc/hcp || sudo test -L /etc/hcp; then
             echo 'The disposable runner already has an HCP policy path.' >&2
@@ -194,6 +218,10 @@ jobs:
               "binary_sha256": sys.argv[2],
               "cargo_lock_sha256": sys.argv[3],
               "scope": "One ephemeral Linux runner, two private loopback receivers and local operator policy",
+              "compute_checks_passed": 7,
+              "load_waves": 24,
+              "distinct_completed_jobs": 193,
+              "replays": 384,
           }
           Path(sys.argv[1]).write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
           PY
@@ -201,7 +229,7 @@ jobs:
             printf '## Verified HCP candidate\n\n'
             printf -- '- Commit `%s`\n- Git tree `%s`\n' "$CANDIDATE_COMMIT" "$CANDIDATE_TREE"
             printf -- '- Static Linux ELF SHA-256 `%s`\n' "$binary_sha"
-            printf -- '- Live sandbox, four private loopback checks and local operator policy passed.\n'
+            printf -- '- Live sandbox, local operator policy, seven compute checks and 24 load waves passed.\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove the scoped runner profile
