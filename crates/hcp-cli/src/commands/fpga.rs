@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 
 #[derive(Subcommand, Debug)]
@@ -22,13 +22,7 @@ pub struct DeployCmd {
 pub fn run(cmd: FpgaCmd, _output_dir: &str) -> Result<()> {
     match cmd {
         FpgaCmd::Deploy(deploy) => {
-            println!("🚀 Deploying to {} board...", deploy.board);
-            if deploy.flash {
-                println!("💾 Flashing bitstream...");
-            }
-            if deploy.verify {
-                println!("✅ Verifying ECC in hardware...");
-            }
+            bail!("FPGA deployment is unavailable for board {}", deploy.board);
         }
         FpgaCmd::List => {
             println!("Supported boards:");

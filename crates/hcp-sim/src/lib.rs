@@ -1,5 +1,6 @@
-use std::fs::File;
-use std::io::Write;
+use std::fs::{create_dir_all, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -27,6 +28,7 @@ pub struct SimReport {
 
 const DATA_POS: [usize; 8] = [3, 5, 6, 7, 9, 10, 11, 12];
 const PARITY_POS: [usize; 4] = [1, 2, 4, 8];
+const HAMMING_BITS: usize = 12;
 
 pub fn hamming_encode_8(data: u8) -> u16 {
     let mut encoded: u16 = 0;
@@ -45,14 +47,14 @@ pub fn hamming_encode_8(data: u8) -> u16 {
         encoded |= parity << (p - 1);
     }
     let overall = encoded.count_ones() % 2;
-    encoded | ((overall as u16) << 12)
+    encoded | ((overall as u16) << HAMMING_BITS)
 }
 
 pub fn hamming_decode_13(encoded: u16) -> (u8, bool, bool) {
     let mut syndrome = 0;
     for &p in &PARITY_POS {
         let mut parity = 0;
-        for bit in 1..=13 {
+        for bit in 1..=HAMMING_BITS {
             if bit & p == p {
                 parity ^= (encoded >> (bit - 1)) & 1;
             }
@@ -62,14 +64,16 @@ pub fn hamming_decode_13(encoded: u16) -> (u8, bool, bool) {
         }
     }
     let overall = encoded.count_ones() % 2;
-    let correctable = syndrome != 0 && overall == 0;
-    let uncorrectable = syndrome != 0 && overall == 1;
+    // The overall parity bit is outside the Hamming syndrome. Odd overall
+    // parity identifies one error for the supported one- and two-error cases.
+    let (fixed, correctable, uncorrectable) = match (syndrome, overall) {
+        (0, 0) => (encoded, false, false),
+        (0, 1) => (encoded ^ (1 << HAMMING_BITS), true, false),
+        (1..=HAMMING_BITS, 1) => (encoded ^ (1 << (syndrome - 1)), true, false),
+        _ => (encoded, false, true),
+    };
 
     let mut data = 0u8;
-    let mut fixed = encoded;
-    if correctable {
-        fixed ^= 1 << (syndrome - 1);
-    }
     for (i, &pos) in DATA_POS.iter().enumerate() {
         if (fixed >> (pos - 1)) & 1 == 1 {
             data |= 1 << i;
@@ -83,20 +87,33 @@ pub fn run_simulation(config: SimConfig) -> Result<SimReport> {
         cycles: config.cycles,
         ..Default::default()
     };
-    let mut vcd = File::create(format!("{}/simulation.vcd", config.output_dir))?;
+    let output = Path::new(&config.output_dir);
+    create_dir_all(output)?;
+    let path = output.join("simulation.vcd");
+    let mut vcd = BufWriter::new(File::create(&path)?);
     writeln!(
         vcd,
-        "$version\nHCP Simulator v0.4.0\n$end\n$timescale 1 ns $end"
+        "$version HCP Simulator v0.4.0 $end\n$timescale 1 ns $end"
     )?;
     writeln!(vcd, "$scope module top $end")?;
-    writeln!(vcd, "$var wire 1 ! clk $end\n$var wire 8 # count $end\n$var wire 13 $ encoded $end\n$upscope $end\n$end")?;
+    writeln!(
+        vcd,
+        "$var wire 1 ! clk $end\n$var wire 8 # count $end\n$var wire 13 $ encoded $end\n$upscope $end\n$enddefinitions $end"
+    )?;
 
     let mut count: u8 = 0;
-    let mut trace = Vec::new();
+    let mut trace = Vec::with_capacity(16);
 
     for cycle in 0..config.cycles {
         let clk = (cycle % 2 == 0) as u8;
-        let encoded = hamming_encode_8(count);
+        let mut encoded = hamming_encode_8(count);
+        if config.inject_errors {
+            encoded ^= match cycle % 4 {
+                0 => 0b01,
+                1 => 0b11,
+                _ => 0,
+            };
+        }
         let (_decoded, corrected, uncorrectable) = hamming_decode_13(encoded);
 
         if corrected {
@@ -106,16 +123,19 @@ pub fn run_simulation(config: SimConfig) -> Result<SimReport> {
             report.ecc_uncorrectable += 1;
         }
 
-        trace.push((cycle, count, encoded, clk));
-        writeln!(vcd, "b{} ${}\n", encoded, cycle * 5)?;
-        writeln!(vcd, "b{:08b} #{}\n", count, cycle * 5)?;
-        writeln!(vcd, "{} !{}\n", if clk == 1 { '1' } else { '0' }, cycle * 5)?;
+        if trace.len() < 16 {
+            trace.push((cycle, count, encoded, clk));
+        }
+        writeln!(vcd, "#{}", u128::from(cycle) * 5)?;
+        writeln!(vcd, "b{:013b} $", encoded)?;
+        writeln!(vcd, "b{:08b} #", count)?;
+        writeln!(vcd, "{}!", clk)?;
         if clk == 1 {
             count = count.wrapping_add(1);
         }
     }
-    writeln!(vcd, "$end")?;
-    report.vcd_path = Some(format!("{}/simulation.vcd", config.output_dir));
+    vcd.flush()?;
+    report.vcd_path = Some(path.to_string_lossy().into_owned());
 
     println!("\n  [Sim] ASCII signal trace (first 16 cycles):\n");
     print!("                    clk │ ");
@@ -135,4 +155,48 @@ pub fn run_simulation(config: SimConfig) -> Result<SimReport> {
     println!("\n");
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hamming_decode_13, hamming_encode_8, HAMMING_BITS};
+
+    #[test]
+    fn clean_codewords_round_trip_without_error_flags() {
+        for data in 0..=u8::MAX {
+            assert_eq!(
+                hamming_decode_13(hamming_encode_8(data)),
+                (data, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn all_single_bit_errors_are_corrected() {
+        for data in 0..=u8::MAX {
+            let codeword = hamming_encode_8(data);
+            for bit in 0..=HAMMING_BITS {
+                let received = codeword ^ (1 << bit);
+                assert_eq!(
+                    hamming_decode_13(received),
+                    (data, true, false),
+                    "bit {bit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_double_bit_errors_are_detected_without_correction() {
+        for data in 0..=u8::MAX {
+            let codeword = hamming_encode_8(data);
+            for first in 0..=HAMMING_BITS {
+                for second in first + 1..=HAMMING_BITS {
+                    let received = codeword ^ (1 << first) ^ (1 << second);
+                    let (_, corrected, uncorrectable) = hamming_decode_13(received);
+                    assert!(!corrected && uncorrectable, "bits {first} and {second}");
+                }
+            }
+        }
+    }
 }

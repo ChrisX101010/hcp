@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod commands;
-use commands::{CompileCmd, FpgaCmd, NodeCmd, PackageCmd, ServeCmd, SimulateCmd};
+use commands::{AgentCmd, CompileCmd, FpgaCmd, NodeCmd, PackageCmd, ServeCmd, SimulateCmd};
 
 /// Hardware Context Protocol — MCP for Hardware
 #[derive(Parser)]
@@ -30,6 +30,8 @@ enum Commands {
     Fpga(FpgaCmd),
     #[command(subcommand)]
     Node(NodeCmd),
+    #[command(subcommand)]
+    Agent(AgentCmd),
     Completion {
         shell: clap_complete::Shell,
     },
@@ -58,6 +60,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Simulate(cmd) => commands::simulate::run(cmd, &cli.output),
         Commands::Fpga(cmd) => commands::fpga::run(cmd, &cli.output),
         Commands::Node(cmd) => commands::node::run(cmd),
+        Commands::Agent(cmd) => commands::agent::run(cmd),
         Commands::Completion { shell } => {
             use clap::CommandFactory;
             clap_complete::generate(shell, &mut Cli::command(), "hcp", &mut std::io::stdout());
@@ -73,7 +76,7 @@ fn print_banner() {
         "║     HCP — Hardware Context Protocol v{}                      ║",
         env!("CARGO_PKG_VERSION")
     );
-    println!("║     Compile → Package → Serve → Simulate → Deploy               ║");
+    println!("║     Local ECC counter demo and verified source packaging        ║");
     println!("║                                                                  ║");
     println!("║     Dedicated to the memory of Zoran Modli (1948-2020)           ║");
     println!("║     and the Galaksija movement — hardware for everyone.          ║");

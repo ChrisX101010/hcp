@@ -1,5 +1,11 @@
-use std::process::Command;
+use std::{
+    io,
+    path::Path,
+    process::{Command, ExitStatus},
+};
 use thiserror::Error;
+
+const LEGACY_PLACEHOLDER: &[u8] = &[0xAB, 0xCD, 0xEF];
 
 #[derive(Error, Debug)]
 pub enum FpgaError {
@@ -9,6 +15,15 @@ pub enum FpgaError {
     ToolNotFound(String),
     #[error("Synthesis failed: {0}")]
     SynthesisError(String),
+    #[error("Bitstream generation requires a verified target profile for {0:?}")]
+    MissingTargetProfile(Board),
+    #[error("An empty or placeholder bitstream cannot be programmed")]
+    InvalidBitstream,
+    #[error("Programmer {tool} failed with {status}")]
+    ProgrammingError {
+        tool: &'static str,
+        status: ExitStatus,
+    },
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -27,46 +42,85 @@ pub struct FpgaDeployer {
 }
 
 impl FpgaDeployer {
-    pub async fn synthesize(&self, verilog_dir: &str) -> Result<Vec<u8>> {
-        tracing::info!("Generating Yosys script...");
-        let script = format!(
-            "read_verilog {dir}/*.sv\nhierarchy -check -top counter_ecc\nproc; opt; memory; opt\ntechmap; opt\nabc -g cmos2; opt\nwrite_verilog -noattr {dir}/synth.v",
-            dir = verilog_dir
-        );
-        std::fs::write(format!("{}/synth.ys", self.work_dir), script)?;
-        tracing::info!("Script written to synth.ys");
-
-        if !Command::new("yosys").arg("-V").output().is_ok() {
-            return Err(FpgaError::ToolNotFound("yosys".to_string()));
-        }
-
-        tracing::info!("Running Yosys synthesis...");
-        let out = Command::new("yosys")
-            .arg("-s")
-            .arg(format!("{}/synth.ys", self.work_dir))
-            .output()?;
-        if !out.status.success() {
-            return Err(FpgaError::SynthesisError(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
-        }
-
-        tracing::info!("✓ Synthesis complete");
-        Ok(vec![0xAB, 0xCD, 0xEF]) // Placeholder bitstream
+    /// A board family alone cannot select the part, pins, and packing format.
+    pub async fn synthesize(&self, _verilog_dir: &str) -> Result<Vec<u8>> {
+        Err(FpgaError::MissingTargetProfile(self.board))
     }
 
+    /// Invoke the programmer for an externally validated board-specific bitstream.
     pub async fn flash(&self, bitstream: &[u8]) -> Result<()> {
-        let path = format!("{}/output.bin", self.work_dir);
+        if bitstream.is_empty() || bitstream == LEGACY_PLACEHOLDER {
+            return Err(FpgaError::InvalidBitstream);
+        }
+
+        let path = Path::new(&self.work_dir).join("output.bin");
         std::fs::write(&path, bitstream)?;
         let tool = match self.board {
             Board::Ice40 => "iceprog",
             Board::Ecp5 => "openFPGALoader",
         };
-        if !Command::new(tool).arg("--version").output().is_ok() {
-            return Err(FpgaError::ToolNotFound(tool.to_string()));
-        }
         tracing::info!("Flashing with {}...", tool);
-        Command::new(tool).arg(&path).status()?;
-        Ok(())
+        check_programmer_result(tool, Command::new(tool).arg(&path).status())
+    }
+}
+
+fn check_programmer_result(tool: &'static str, result: io::Result<ExitStatus>) -> Result<()> {
+    match result {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(FpgaError::ProgrammingError { tool, status }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(FpgaError::ToolNotFound(tool.to_owned()))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn board_families_cannot_generate_a_bitstream() {
+        for board in [Board::Ice40, Board::Ecp5] {
+            let deployer = FpgaDeployer {
+                board,
+                work_dir: std::env::current_exe().unwrap().display().to_string(),
+            };
+            assert!(matches!(
+                deployer.synthesize("").await,
+                Err(FpgaError::MissingTargetProfile(target)) if target == board
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_bitstreams_are_rejected_before_staging() {
+        let deployer = FpgaDeployer {
+            board: Board::Ice40,
+            work_dir: std::env::current_exe().unwrap().display().to_string(),
+        };
+        for bitstream in [&[][..], LEGACY_PLACEHOLDER] {
+            assert!(matches!(
+                deployer.flash(bitstream).await,
+                Err(FpgaError::InvalidBitstream)
+            ));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn checks_programmer_exit_status_without_running_a_programmer() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let failure_code = if cfg!(unix) { 1 << 8 } else { 1 };
+        assert!(check_programmer_result("fixture", Ok(ExitStatus::from_raw(0))).is_ok());
+        assert!(matches!(
+            check_programmer_result("fixture", Ok(ExitStatus::from_raw(failure_code))),
+            Err(FpgaError::ProgrammingError { tool: "fixture", status })
+                if status.code() == Some(1)
+        ));
     }
 }

@@ -2,18 +2,18 @@
 name = "hcp-identity"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 description = "Ed25519 node identity, signing, and trust store for HCP"
 license = "Apache-2.0"
 repository = "https://github.com/ChrisX101010/hcp"
 
 [dependencies]
 hcp-fabric = { path = "../hcp-fabric" }
-ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["rand_core"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["rand_core", "zeroize"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 
-# Pin transitive deps to versions that build on Rust 1.75 (avoid edition2024).
-zeroize = "=1.7.0"
+# Enforce the fixed transitive floor for downstream lockfiles.
+curve25519-dalek = { version = "5.1.0", default-features = false }
 
 [[example]]
 name = "paired_handshake"
