@@ -126,6 +126,10 @@ def set_deadline(stream, deadline):
 def authenticate(stream, pin, deadline, *, alpn=ALPN):
     set_deadline(stream, deadline)
     stream.do_handshake()
+    verify_tls_peer(stream, pin, alpn=alpn)
+
+
+def verify_tls_peer(stream, pin, *, alpn=ALPN):
     identity = stream.getpeercert(binary_form=True)
     if not identity or not hmac.compare_digest(hashlib.sha256(identity).digest(), pin):
         raise ProbeError("peer_pin_mismatch")
