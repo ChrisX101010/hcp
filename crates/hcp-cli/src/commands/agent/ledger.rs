@@ -1,6 +1,7 @@
 use super::{compute, usage, PeerId, Reply};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 use uuid::Uuid;
@@ -29,7 +30,8 @@ pub(super) struct Ledger {
     connection: Connection,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Lease {
     pub(super) peer: PeerId,
     pub(super) id: Uuid,
@@ -54,6 +56,10 @@ impl Ledger {
              CREATE TABLE IF NOT EXISTS agent_compute_peers (
                  peer BLOB PRIMARY KEY NOT NULL REFERENCES agent_peers(peer)
              );
+             CREATE TABLE IF NOT EXISTS agent_worker_peers (
+                 peer BLOB PRIMARY KEY NOT NULL CHECK (length(peer) = 32),
+                 revoked INTEGER NOT NULL CHECK (revoked IN (0, 1))
+             );
              CREATE TABLE IF NOT EXISTS agent_jobs (
                  peer BLOB NOT NULL REFERENCES agent_peers(peer),
                  id BLOB NOT NULL CHECK (length(id) = 16),
@@ -68,6 +74,16 @@ impl Ledger {
                  PRIMARY KEY (peer, id),
                  CHECK ((state = 'running') = (lease_until IS NOT NULL)),
                  CHECK ((state = 'completed') = (digest IS NOT NULL))
+             );
+             CREATE TABLE IF NOT EXISTS agent_worker_grants (
+                 worker BLOB NOT NULL REFERENCES agent_worker_peers(peer),
+                 claim BLOB NOT NULL CHECK (length(claim) = 16),
+                 peer BLOB NOT NULL,
+                 id BLOB NOT NULL,
+                 epoch INTEGER NOT NULL CHECK (epoch > 0),
+                 PRIMARY KEY (worker, claim),
+                 UNIQUE (peer, id, epoch),
+                 FOREIGN KEY (peer, id) REFERENCES agent_jobs(peer, id)
              );
              CREATE INDEX IF NOT EXISTS agent_ready_jobs
                  ON agent_jobs(lane, created_at, peer, id) WHERE state = 'queued';
@@ -119,6 +135,10 @@ impl Ledger {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            !permits_worker(&tx, peer)?,
+            "worker certificate cannot be enrolled as a submitter"
+        );
         tx.execute(
             "INSERT INTO agent_peers (peer, revoked) VALUES (?1, 0)
              ON CONFLICT (peer) DO NOTHING",
@@ -150,10 +170,41 @@ impl Ledger {
             [peer.as_slice()],
         )?;
         tx.execute(
+            "INSERT INTO agent_worker_peers (peer, revoked) VALUES (?1, 1)
+             ON CONFLICT (peer) DO UPDATE SET revoked = 1",
+            [peer.as_slice()],
+        )?;
+        tx.execute(
             "UPDATE agent_jobs SET state = 'revoked', lease_until = NULL
              WHERE peer = ?1 AND state IN ('queued', 'running')",
             [peer.as_slice()],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn enroll_worker(&mut self, peer: &PeerId) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let submitter_record: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM agent_peers WHERE peer = ?1)",
+            [peer.as_slice()],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !submitter_record,
+            "submitter or revoked certificate cannot be enrolled as a worker"
+        );
+        tx.execute(
+            "INSERT INTO agent_worker_peers (peer, revoked) VALUES (?1, 0)
+             ON CONFLICT (peer) DO NOTHING",
+            [peer.as_slice()],
+        )?;
+        ensure!(
+            permits_worker(&tx, peer)?,
+            "revoked worker cannot be enrolled again"
+        );
         tx.commit()?;
         Ok(())
     }
@@ -299,54 +350,47 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = observe_time(&tx, clock()?)?;
-        tx.execute(
-            "UPDATE agent_jobs SET state = 'expired', lease_until = NULL
-             WHERE state IN ('queued', 'running') AND expires_at <= ?1",
-            [now],
-        )?;
-        tx.execute(
-            "UPDATE agent_jobs SET state = 'queued', lease_until = NULL
-             WHERE state = 'running' AND lease_until <= ?1",
-            [now],
-        )?;
-        let next_lane = tx.query_row(
-            "SELECT next_lane FROM agent_clock WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        let selected = match find_ready(&tx, next_lane, kind)? {
-            None if next_lane != 0 => find_ready(&tx, 0, kind)?,
-            selected => selected,
-        };
-        let lease = if let Some(job) = selected {
-            let peer =
-                PeerId::try_from(job.peer.as_slice()).context("invalid ledger peer fingerprint")?;
-            let id = Uuid::from_slice(&job.id).context("invalid ledger job ID")?;
-            let epoch = job.epoch.checked_add(1).context("lease epoch overflow")?;
-            let lease_until = now
-                .checked_add(LEASE_MS)
-                .context("lease deadline overflow")?
-                .min(job.expires_at);
-            tx.execute(
-                "UPDATE agent_jobs SET state = 'running', epoch = ?1, lease_until = ?2
-                 WHERE peer = ?3 AND id = ?4",
-                params![
-                    epoch,
-                    lease_until,
-                    peer.as_slice(),
-                    id.as_bytes().as_slice()
-                ],
-            )?;
-            tx.execute(
-                "UPDATE agent_clock SET next_lane = ?1 WHERE singleton = 1",
-                [(job.lane + 1) % LANES],
-            )?;
-            Some(Lease { peer, id, epoch })
-        } else {
-            None
-        };
+        let lease = claim_ready(&tx, kind, now)?;
         tx.commit()?;
         Ok(lease)
+    }
+
+    pub(super) fn claim_remote(
+        &mut self,
+        worker: &PeerId,
+        claim: Uuid,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<Reply> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !permits_worker(&tx, worker)? {
+            return Ok(Reply::Denied);
+        }
+        let now = observe_time(&tx, clock()?)?;
+        let reply = if let Some(lease) = worker_grant(&tx, worker, claim)? {
+            match read_job(&tx, &lease.peer, lease.id, now)? {
+                Reply::Running { epoch } if epoch == lease.epoch => Reply::WorkerLease { lease },
+                _ => Reply::WorkerFenced,
+            }
+        } else if let Some(lease) = claim_ready(&tx, JobKind::Compute, now)? {
+            tx.execute(
+                "INSERT INTO agent_worker_grants (worker, claim, peer, id, epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    worker.as_slice(),
+                    claim.as_bytes().as_slice(),
+                    lease.peer.as_slice(),
+                    lease.id.as_bytes().as_slice(),
+                    lease.epoch
+                ],
+            )?;
+            Reply::WorkerLease { lease }
+        } else {
+            Reply::WorkerIdle
+        };
+        tx.commit()?;
+        Ok(reply)
     }
 
     pub(super) fn finish(
@@ -375,6 +419,51 @@ impl Ledger {
         self.finish_kind(lease, digest, JobKind::Compute, clock)
     }
 
+    pub(super) fn finish_remote(
+        &mut self,
+        worker: &PeerId,
+        claim: Uuid,
+        lease: &Lease,
+        digest: String,
+        clock: impl FnOnce() -> Result<i64>,
+    ) -> Result<Reply> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !permits_worker(&tx, worker)? {
+            return Ok(Reply::Denied);
+        }
+        let valid_digest = digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid_digest
+            || worker_grant(&tx, worker, claim)?.as_ref() != Some(lease)
+            || !permits_compute(&tx, &lease.peer)?
+        {
+            return Ok(Reply::WorkerFenced);
+        }
+        let now = observe_time(&tx, clock()?)?;
+        let state = read_job(&tx, &lease.peer, lease.id, now)?;
+        let reply = match &state {
+            Reply::ComputeCompleted {
+                epoch,
+                digest: committed_digest,
+                ..
+            } if *epoch == lease.epoch && committed_digest == &digest => state,
+            Reply::Running { epoch } if *epoch == lease.epoch => {
+                if commit_result(&tx, lease, &digest, JobKind::Compute, now)? {
+                    read_job(&tx, &lease.peer, lease.id, now)?
+                } else {
+                    Reply::WorkerFenced
+                }
+            }
+            _ => Reply::WorkerFenced,
+        };
+        tx.commit()?;
+        Ok(reply)
+    }
+
     fn finish_kind(
         &mut self,
         lease: &Lease,
@@ -386,27 +475,99 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = observe_time(&tx, clock()?)?;
-        let changed = tx.execute(
-            "UPDATE agent_jobs SET state = 'completed', lease_until = NULL, digest = ?1
-             WHERE peer = ?2 AND id = ?3 AND state = 'running' AND epoch = ?4
-               AND lease_until > ?5 AND expires_at > ?5
-               AND kind = ?6
-               AND EXISTS (SELECT 1 FROM agent_peers WHERE peer = ?2 AND revoked = 0)",
+        let remote = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM agent_worker_grants WHERE peer = ?1 AND id = ?2 AND epoch = ?3
+             )",
             params![
-                digest,
                 lease.peer.as_slice(),
                 lease.id.as_bytes().as_slice(),
-                lease.epoch,
-                now,
-                kind.name()
+                lease.epoch
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let completed = !remote && commit_result(&tx, lease, &digest, kind, now)?;
+        tx.commit()?;
+        Ok(completed)
+    }
+}
+
+fn claim_ready(tx: &Transaction<'_>, kind: JobKind, now: i64) -> Result<Option<Lease>> {
+    tx.execute(
+        "UPDATE agent_jobs SET state = 'expired', lease_until = NULL
+         WHERE state IN ('queued', 'running') AND expires_at <= ?1",
+        [now],
+    )?;
+    tx.execute(
+        "UPDATE agent_jobs SET state = 'queued', lease_until = NULL
+         WHERE state = 'running' AND lease_until <= ?1",
+        [now],
+    )?;
+    let next_lane = tx.query_row(
+        "SELECT next_lane FROM agent_clock WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let selected = match find_ready(tx, next_lane, kind)? {
+        None if next_lane != 0 => find_ready(tx, 0, kind)?,
+        selected => selected,
+    };
+    let lease = if let Some(job) = selected {
+        let peer =
+            PeerId::try_from(job.peer.as_slice()).context("invalid ledger peer fingerprint")?;
+        let id = Uuid::from_slice(&job.id).context("invalid ledger job ID")?;
+        let epoch = job.epoch.checked_add(1).context("lease epoch overflow")?;
+        let lease_until = now
+            .checked_add(LEASE_MS)
+            .context("lease deadline overflow")?
+            .min(job.expires_at);
+        tx.execute(
+            "UPDATE agent_jobs SET state = 'running', epoch = ?1, lease_until = ?2
+             WHERE peer = ?3 AND id = ?4",
+            params![
+                epoch,
+                lease_until,
+                peer.as_slice(),
+                id.as_bytes().as_slice()
             ],
         )?;
-        if changed == 1 && kind == JobKind::Compute {
-            usage::record_completed(&tx, lease, &digest, now)?;
-        }
-        tx.commit()?;
-        Ok(changed == 1)
+        tx.execute(
+            "UPDATE agent_clock SET next_lane = ?1 WHERE singleton = 1",
+            [(job.lane + 1) % LANES],
+        )?;
+        Some(Lease { peer, id, epoch })
+    } else {
+        None
+    };
+    Ok(lease)
+}
+
+fn commit_result(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+    digest: &str,
+    kind: JobKind,
+    now: i64,
+) -> Result<bool> {
+    let changed = tx.execute(
+        "UPDATE agent_jobs SET state = 'completed', lease_until = NULL, digest = ?1
+         WHERE peer = ?2 AND id = ?3 AND state = 'running' AND epoch = ?4
+           AND lease_until > ?5 AND expires_at > ?5
+           AND kind = ?6
+           AND EXISTS (SELECT 1 FROM agent_peers WHERE peer = ?2 AND revoked = 0)",
+        params![
+            digest,
+            lease.peer.as_slice(),
+            lease.id.as_bytes().as_slice(),
+            lease.epoch,
+            now,
+            kind.name()
+        ],
+    )?;
+    if changed == 1 && kind == JobKind::Compute {
+        usage::record_completed(tx, lease, digest, now)?;
     }
+    Ok(changed == 1)
 }
 
 fn lane(id: Uuid) -> i64 {
@@ -489,6 +650,42 @@ fn permits_compute(connection: &Connection, peer: &PeerId) -> Result<bool> {
         .context("read compute authorization")
 }
 
+fn permits_worker(connection: &Connection, worker: &PeerId) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM agent_worker_peers WHERE peer = ?1 AND revoked = 0)",
+            [worker.as_slice()],
+            |row| row.get(0),
+        )
+        .context("read remote worker authorization")
+}
+
+fn worker_grant(connection: &Connection, worker: &PeerId, claim: Uuid) -> Result<Option<Lease>> {
+    let stored = connection
+        .query_row(
+            "SELECT peer, id, epoch FROM agent_worker_grants WHERE worker = ?1 AND claim = ?2",
+            params![worker.as_slice(), claim.as_bytes().as_slice()],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    stored
+        .map(|(peer, id, epoch)| {
+            Ok(Lease {
+                peer: PeerId::try_from(peer.as_slice())
+                    .context("invalid ledger peer fingerprint")?,
+                id: Uuid::from_slice(&id).context("invalid ledger job ID")?,
+                epoch,
+            })
+        })
+        .transpose()
+}
+
 fn compute_available(connection: &Connection, now: i64) -> Result<bool> {
     connection
         .query_row(
@@ -553,6 +750,7 @@ mod tests {
 
     const FIRST: PeerId = [0x11; 32];
     const SECOND: PeerId = [0x22; 32];
+    const THIRD: PeerId = [0x33; 32];
 
     struct TestDir(PathBuf);
 
@@ -575,6 +773,163 @@ mod tests {
             }
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn remote_failover_commits_and_meters_exactly_one_receipt() -> Result<()> {
+        let database = TestDir::new()?;
+        let mut ledger = database.open()?;
+        ledger.enroll_with_scope(&FIRST, true)?;
+        ledger.enroll_worker(&SECOND)?;
+        ledger.enroll_worker(&THIRD)?;
+        let job = Uuid::from_u128(1);
+        let first_claim = Uuid::from_u128(2);
+        let second_claim = Uuid::from_u128(3);
+        assert_eq!(
+            ledger.submit_compute(&FIRST, job, || Ok(1_000))?,
+            Reply::Queued
+        );
+        let Reply::WorkerLease { lease: initial } =
+            ledger.claim_remote(&SECOND, first_claim, || Ok(1_000))?
+        else {
+            panic!("first worker did not receive the compute lease");
+        };
+        assert_eq!(initial.epoch, 1);
+        assert_eq!(initial.id, job);
+        drop(ledger);
+
+        let mut ledger = database.open()?;
+        assert!(matches!(
+            ledger.claim_remote(&SECOND, first_claim, || Ok(1_001))?,
+            Reply::WorkerLease { lease } if lease == initial
+        ));
+        assert_eq!(
+            ledger.claim_remote(&THIRD, second_claim, || Ok(1_001))?,
+            Reply::WorkerIdle
+        );
+        let digest = compute::execute(&initial, Duration::ZERO)?;
+        assert!(!ledger.finish_compute(&initial, digest.clone(), || Ok(1_001))?);
+        assert_eq!(
+            ledger.finish_remote(&THIRD, first_claim, &initial, digest.clone(), || Ok(1_001))?,
+            Reply::WorkerFenced
+        );
+        let takeover = 1_000 + LEASE_MS;
+        let Reply::WorkerLease { lease: replacement } =
+            ledger.claim_remote(&THIRD, second_claim, || Ok(takeover))?
+        else {
+            panic!("second worker did not take over the abandoned lease");
+        };
+        assert_eq!(replacement.id, job);
+        assert_eq!(replacement.epoch, 2);
+        assert_eq!(
+            ledger.finish_remote(&SECOND, first_claim, &initial, digest.clone(), || Ok(
+                takeover
+            ))?,
+            Reply::WorkerFenced
+        );
+        let winner =
+            ledger.finish_remote(&THIRD, second_claim, &replacement, digest.clone(), || {
+                Ok(takeover + 1)
+            })?;
+        assert!(matches!(winner, Reply::ComputeCompleted { epoch: 2, .. }));
+        drop(ledger);
+
+        let mut ledger = database.open()?;
+        assert_eq!(
+            ledger.finish_remote(&THIRD, second_claim, &replacement, digest, || Ok(
+                takeover + 2
+            ))?,
+            winner
+        );
+        assert_eq!(
+            ledger.submit_compute(&FIRST, job, || Ok(takeover + 2))?,
+            winner
+        );
+        let next = Uuid::from_u128(4);
+        assert_eq!(
+            ledger.submit_compute(&FIRST, next, || Ok(takeover + 2))?,
+            Reply::Queued
+        );
+        assert_eq!(
+            ledger.claim_remote(&SECOND, first_claim, || Ok(takeover + 2))?,
+            Reply::WorkerFenced
+        );
+        assert_eq!(
+            ledger.claim_remote(&THIRD, second_claim, || Ok(takeover + 2))?,
+            Reply::WorkerFenced
+        );
+        assert_eq!(
+            ledger.status(&FIRST, next, || Ok(takeover + 2))?,
+            Reply::Queued
+        );
+        let usage_count: i64 =
+            ledger
+                .connection
+                .query_row("SELECT count(*) FROM agent_compute_usage", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(usage_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_role_is_exclusive_and_revocation_fences_an_active_grant() -> Result<()> {
+        let database = TestDir::new()?;
+        let mut ledger = database.open()?;
+        ledger.enroll_with_scope(&FIRST, true)?;
+        ledger.enroll_worker(&SECOND)?;
+        assert!(ledger.enroll_worker(&FIRST).is_err());
+        assert!(ledger.enroll_with_scope(&SECOND, true).is_err());
+        // Revocations written before worker enrollment existed are still binding.
+        ledger.connection.execute(
+            "INSERT INTO agent_peers (peer, revoked) VALUES (?1, 1)",
+            [THIRD.as_slice()],
+        )?;
+        assert!(ledger.enroll_worker(&THIRD).is_err());
+        let job = Uuid::from_u128(1);
+        let claim = Uuid::from_u128(2);
+        assert_eq!(ledger.submit(&SECOND, job, || Ok(1_000))?, Reply::Denied);
+        assert_eq!(
+            ledger.submit_compute(&SECOND, job, || Ok(1_000))?,
+            Reply::Denied
+        );
+        assert_eq!(
+            ledger.claim_remote(&FIRST, claim, || Ok(1_000))?,
+            Reply::Denied
+        );
+        assert_eq!(
+            ledger.submit_compute(&FIRST, job, || Ok(1_000))?,
+            Reply::Queued
+        );
+        let Reply::WorkerLease { lease } = ledger.claim_remote(&SECOND, claim, || Ok(1_000))?
+        else {
+            panic!("worker did not receive a lease");
+        };
+        assert_eq!(
+            ledger.finish_remote(&SECOND, claim, &lease, "A".repeat(64), || Ok(1_001))?,
+            Reply::WorkerFenced
+        );
+        ledger.revoke(&SECOND)?;
+        drop(ledger);
+
+        let mut ledger = database.open()?;
+        assert!(ledger.enroll_worker(&SECOND).is_err());
+        assert!(ledger.enroll_with_scope(&SECOND, false).is_err());
+        assert_eq!(
+            ledger.claim_remote(&SECOND, claim, || Ok(1_002))?,
+            Reply::Denied
+        );
+        assert_eq!(
+            ledger.finish_remote(&SECOND, claim, &lease, "a".repeat(64), || Ok(1_002))?,
+            Reply::Denied
+        );
+        assert!(ledger.claim_kind(JobKind::Compute, || Ok(1_002))?.is_none());
+        let reclaimed = ledger
+            .claim_kind(JobKind::Compute, || Ok(1_000 + LEASE_MS))?
+            .context("local worker must be able to reclaim a revoked remote worker's lease")?;
+        assert_eq!(reclaimed.epoch, 2);
+        assert_eq!(reclaimed.id, job);
+        Ok(())
     }
 
     #[test]

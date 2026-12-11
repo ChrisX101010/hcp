@@ -13,13 +13,15 @@ use uuid::Uuid;
 mod compute;
 mod dispatch;
 mod ledger;
+mod reconnect;
 mod tool_run;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod tool_sandbox;
 mod transport;
 mod usage;
+mod worker;
 
-use ledger::{JobKind, Ledger};
+use ledger::{JobKind, Lease, Ledger};
 
 type PeerId = [u8; 32];
 
@@ -48,6 +50,8 @@ pub enum AgentCmd {
     Request(RequestArgs),
     /// Claim and complete one local diagnostic.
     Work(WorkArgs),
+    /// Continuously run bounded compute leases from one authoritative receiver.
+    Worker(worker::WorkerArgs),
     /// Place a bounded compute job on an approved private receiver.
     Dispatch(dispatch::DispatchArgs),
     /// Export local records of completed compute reservations.
@@ -58,10 +62,14 @@ pub enum AgentCmd {
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
-    #[arg(long)]
-    bind: SocketAddr,
+    /// Private local endpoint to listen on.
+    #[arg(long, value_name = "IP:PORT")]
+    bind: String,
     #[arg(long)]
     state: PathBuf,
+    /// Include the listener address in the readiness line for local automation.
+    #[arg(long)]
+    show_address: bool,
     #[command(flatten)]
     tls: TlsFiles,
 }
@@ -76,12 +84,16 @@ pub struct PeerArgs {
     /// Grant compute admission as well as ordinary diagnostic access.
     #[arg(long)]
     allow_compute: bool,
+    /// Enroll a dedicated remote compute worker identity.
+    #[arg(long, conflicts_with = "allow_compute")]
+    allow_worker: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct RequestArgs {
-    #[arg(long)]
-    address: SocketAddr,
+    /// Private endpoint of the receiver.
+    #[arg(long, value_name = "IP:PORT")]
+    address: String,
     /// Certificate DNS name expected for the remote peer.
     #[arg(long)]
     server_name: String,
@@ -91,6 +103,9 @@ pub struct RequestArgs {
     job: Option<Uuid>,
     #[arg(long, value_enum)]
     op: Operation,
+    /// Reconnect to this receiver and wait this long for a terminal job result.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=120))]
+    wait_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -124,9 +139,23 @@ pub struct UsageArgs {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Capacity,
-    Submit { id: Uuid },
-    SubmitCompute { id: Uuid },
-    Status { id: Uuid },
+    Submit {
+        id: Uuid,
+    },
+    SubmitCompute {
+        id: Uuid,
+    },
+    Status {
+        id: Uuid,
+    },
+    ClaimCompute {
+        claim: Uuid,
+    },
+    FinishCompute {
+        claim: Uuid,
+        lease: Lease,
+        digest: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +186,11 @@ enum Reply {
         cpu_threads: u8,
         memory_bytes: usize,
     },
+    WorkerIdle,
+    WorkerLease {
+        lease: Lease,
+    },
+    WorkerFenced,
 }
 
 fn unix_millis() -> Result<i64> {
@@ -183,23 +217,34 @@ fn read_peer_id(path: &Path) -> Result<PeerId> {
 pub fn run(cmd: AgentCmd) -> Result<()> {
     match cmd {
         AgentCmd::Serve(args) => {
+            let bind: SocketAddr = args.bind.parse().context("invalid --bind IP:port")?;
             let state = Arc::new(Mutex::new(Ledger::open(&args.state)?));
-            tokio::runtime::Runtime::new()?
-                .block_on(transport::serve(args.bind, &args.tls, state))?;
+            tokio::runtime::Runtime::new()?.block_on(transport::serve(
+                bind,
+                &args.tls,
+                state,
+                args.show_address,
+            ))?;
         }
         AgentCmd::Enroll(args) => {
             let peer = read_peer_id(&args.peer_cert)?;
-            Ledger::open(&args.state)?.enroll_with_scope(&peer, args.allow_compute)?;
+            let mut ledger = Ledger::open(&args.state)?;
+            if args.allow_worker {
+                ledger.enroll_worker(&peer)?;
+            } else {
+                ledger.enroll_with_scope(&peer, args.allow_compute)?;
+            }
         }
         AgentCmd::Revoke(args) => {
             anyhow::ensure!(
-                !args.allow_compute,
-                "--allow-compute is only valid for enroll"
+                !args.allow_compute && !args.allow_worker,
+                "--allow-compute and --allow-worker are only valid for enroll"
             );
             let peer = read_peer_id(&args.peer_cert)?;
             Ledger::open(&args.state)?.revoke(&peer)?;
         }
         AgentCmd::Request(args) => {
+            let address: SocketAddr = args.address.parse().context("invalid --address IP:port")?;
             let request = match (args.op, args.job) {
                 (Operation::Capacity, None) => Request::Capacity,
                 (Operation::Capacity, Some(_)) => anyhow::bail!("capacity does not take --job"),
@@ -209,8 +254,19 @@ pub fn run(cmd: AgentCmd) -> Result<()> {
                 (_, None) => anyhow::bail!("this operation requires --job"),
             };
             let reply = tokio::runtime::Runtime::new()?.block_on(async {
+                if let Some(seconds) = args.wait_seconds {
+                    return worker::request_and_wait(
+                        address,
+                        &args.server_name,
+                        &args.tls,
+                        request,
+                        args.job,
+                        Duration::from_secs(seconds),
+                    )
+                    .await;
+                }
                 let client =
-                    transport::Client::connect(args.address, &args.server_name, &args.tls).await?;
+                    transport::Client::connect(address, &args.server_name, &args.tls).await?;
                 let reply = client.request(&request).await;
                 client.close().await;
                 reply
@@ -247,6 +303,7 @@ pub fn run(cmd: AgentCmd) -> Result<()> {
             let outcome = if finished { "completed" } else { "fenced" };
             println!("HCP_AGENT_WORK={outcome}");
         }
+        AgentCmd::Worker(args) => worker::run(args)?,
         AgentCmd::Dispatch(args) => dispatch::run(args)?,
         AgentCmd::Usage(args) => {
             println!("{}", serde_json::to_string(&usage::read(&args.state)?)?);

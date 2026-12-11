@@ -95,18 +95,38 @@ pub(super) fn server_endpoint(address: SocketAddr, tls: &TlsFiles) -> Result<End
     Ok(Endpoint::server(config, address)?)
 }
 
-fn client_endpoint(address: SocketAddr, tls: &TlsFiles) -> Result<(Endpoint, PeerId)> {
-    let (roots, cert, key) = credential_material(tls)?;
-    let local_peer = peer_id(cert.as_ref());
-    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider())
-        .with_protocol_versions(&[&TLS13])?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(vec![cert], key)?;
-    tls_config.alpn_protocols = vec![ALPN.to_vec()];
-    tls_config.enable_early_data = false;
-    tls_config.resumption = rustls::client::Resumption::disabled();
-    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_config)?));
-    config.transport_config(limits(0)?);
+pub(super) struct ClientCredentials {
+    config: quinn::ClientConfig,
+    local_peer: PeerId,
+}
+
+impl ClientCredentials {
+    pub(super) fn load(tls: &TlsFiles) -> Result<Self> {
+        let (roots, cert, key) = credential_material(tls)?;
+        let local_peer = peer_id(cert.as_ref());
+        let mut tls_config = rustls::ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&TLS13])?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![cert], key)?;
+        tls_config.alpn_protocols = vec![ALPN.to_vec()];
+        tls_config.enable_early_data = false;
+        tls_config.resumption = rustls::client::Resumption::disabled();
+        let mut config =
+            quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls_config)?));
+        config.transport_config(limits(0)?);
+        Ok(Self { config, local_peer })
+    }
+}
+
+pub(super) fn validate_destination(address: SocketAddr) -> Result<()> {
+    stage_address(address)?;
+    if address.port() == 0 {
+        bail!("An HCP agent destination needs a nonzero port");
+    }
+    Ok(())
+}
+
+fn client_endpoint(address: SocketAddr, credentials: &ClientCredentials) -> Result<Endpoint> {
     let local_ip = match address.ip() {
         IpAddr::V4(ip) if ip.is_loopback() => Ipv4Addr::LOCALHOST.into(),
         IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -114,8 +134,8 @@ fn client_endpoint(address: SocketAddr, tls: &TlsFiles) -> Result<(Endpoint, Pee
         IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
     let mut endpoint = Endpoint::client(SocketAddr::new(local_ip, 0))?;
-    endpoint.set_default_client_config(config);
-    Ok((endpoint, local_peer))
+    endpoint.set_default_client_config(credentials.config.clone());
+    Ok(endpoint)
 }
 
 fn authenticated_peer(connection: &Connection) -> Result<PeerId> {
@@ -152,6 +172,12 @@ async fn respond(
             Request::Submit { id } => ledger.submit(&peer, id, unix_millis),
             Request::SubmitCompute { id } => ledger.submit_compute(&peer, id, unix_millis),
             Request::Status { id } => ledger.status(&peer, id, unix_millis),
+            Request::ClaimCompute { claim } => ledger.claim_remote(&peer, claim, unix_millis),
+            Request::FinishCompute {
+                claim,
+                lease,
+                digest,
+            } => ledger.finish_remote(&peer, claim, &lease, digest, unix_millis),
         }
     })
     .await??;
@@ -185,9 +211,18 @@ async fn handle_connection(incoming: Incoming, ledger: Arc<Mutex<Ledger>>) -> Re
     Ok(())
 }
 
-pub async fn serve(bind: SocketAddr, tls: &TlsFiles, ledger: Arc<Mutex<Ledger>>) -> Result<()> {
+pub async fn serve(
+    bind: SocketAddr,
+    tls: &TlsFiles,
+    ledger: Arc<Mutex<Ledger>>,
+    show_address: bool,
+) -> Result<()> {
     let endpoint = server_endpoint(bind, tls)?;
-    println!("HCP_AGENT_LISTEN={}", endpoint.local_addr()?);
+    if show_address {
+        println!("HCP_AGENT_LISTEN={}", endpoint.local_addr()?);
+    } else {
+        println!("HCP agent is ready");
+    }
     io::stdout().flush()?;
     accept(endpoint, ledger).await
 }
@@ -237,11 +272,17 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(address: SocketAddr, server_name: &str, tls: &TlsFiles) -> Result<Self> {
-        stage_address(address)?;
-        if address.port() == 0 {
-            bail!("An HCP agent destination needs a nonzero port");
-        }
-        let (endpoint, local_peer) = client_endpoint(address, tls)?;
+        validate_destination(address)?;
+        let credentials = ClientCredentials::load(tls)?;
+        Self::connect_prepared(address, server_name, &credentials).await
+    }
+
+    pub(super) async fn connect_prepared(
+        address: SocketAddr,
+        server_name: &str,
+        credentials: &ClientCredentials,
+    ) -> Result<Self> {
+        let endpoint = client_endpoint(address, credentials)?;
         let connection = timeout(HANDSHAKE_TIMEOUT, endpoint.connect(address, server_name)?)
             .await
             .context("HCP agent TLS handshake timed out")??;
@@ -249,7 +290,7 @@ impl Client {
         Ok(Self {
             endpoint,
             connection,
-            local_peer,
+            local_peer: credentials.local_peer,
         })
     }
 

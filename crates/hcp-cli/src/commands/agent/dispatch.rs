@@ -23,11 +23,14 @@ pub struct DispatchArgs {
     #[arg(long)]
     journal: PathBuf,
     /// Approved private receiver as DNS_NAME=IP:PORT. Repeat for each receiver.
-    #[arg(long = "node", required = true)]
-    nodes: Vec<Node>,
+    #[arg(long = "node", value_name = "DNS_NAME=IP:PORT", required = true)]
+    nodes: Vec<String>,
     /// Unique compute job ID. A repeated ID queries the previously selected receiver.
     #[arg(long)]
     job: Uuid,
+    /// Include the receiver address in JSON output for local automation.
+    #[arg(long)]
+    show_address: bool,
     #[command(flatten)]
     tls: TlsFiles,
 }
@@ -155,11 +158,24 @@ fn next_receiver(candidates: u64, start: u32) -> Option<u32> {
     (rotated != 0).then(|| (start + rotated.trailing_zeros()) % u64::BITS)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct Outcome<'a> {
     job: Uuid,
     node: Option<&'a Node>,
     reply: Reply,
+}
+
+impl Outcome<'_> {
+    fn output(&self, show_address: bool) -> serde_json::Value {
+        let node = self.node.map(|node| {
+            if show_address {
+                serde_json::json!(node)
+            } else {
+                serde_json::json!({ "server_name": node.server_name })
+            }
+        });
+        serde_json::json!({ "job": self.job, "node": node, "reply": self.reply })
+    }
 }
 
 async fn place<'a>(
@@ -184,12 +200,9 @@ async fn place<'a>(
         } else {
             Request::Status { id: job }
         };
-        let reply = exchange(node, request).await.with_context(|| {
-            format!(
-                "job {job} is journaled on {} ({})",
-                node.server_name, node.address
-            )
-        })?;
+        let reply = exchange(node, request)
+            .await
+            .with_context(|| format!("job {job} is journaled on {}", node.server_name))?;
         if new && reply == Reply::AtCapacity {
             candidates &= !(1 << current);
             route = next_receiver(candidates, current + 1);
@@ -240,16 +253,21 @@ async fn exchange(node: &Node, request: Request, tls: &TlsFiles, peer: PeerId) -
 }
 
 pub(super) fn run(args: DispatchArgs) -> Result<()> {
+    let nodes = args
+        .nodes
+        .iter()
+        .map(|node| node.parse::<Node>())
+        .collect::<Result<Vec<_>>>()?;
     let peer = read_peer_id(&args.tls.cert)?;
     let journal = Journal::open(&args.journal)?;
     let outcome = tokio::runtime::Runtime::new()?.block_on(place(
         &journal,
         args.job,
-        &args.nodes,
+        &nodes,
         &peer,
         async |node, request| exchange(node, request, &args.tls, peer).await,
     ))?;
-    println!("{}", serde_json::to_string(&outcome)?);
+    println!("{}", outcome.output(args.show_address));
     Ok(())
 }
 
@@ -270,6 +288,24 @@ mod tests {
             "node-a.test=127.0.0.1:7443".parse()?,
             "node-b.test=127.0.0.1:7444".parse()?,
         ])
+    }
+
+    #[test]
+    fn dispatch_output_omits_receiver_address_unless_requested() -> Result<()> {
+        let nodes = test_nodes()?;
+        let outcome = Outcome {
+            job: Uuid::nil(),
+            node: Some(&nodes[0]),
+            reply: Reply::Queued,
+        };
+        let ordinary = outcome.output(false);
+        let automation = outcome.output(true);
+        assert_eq!(ordinary["node"]["server_name"], "node-a.test");
+        assert!(ordinary["node"].get("address").is_none());
+        assert_eq!(automation["node"]["address"], "127.0.0.1:7443");
+        assert_eq!(automation["job"], ordinary["job"]);
+        assert_eq!(automation["reply"], ordinary["reply"]);
+        Ok(())
     }
 
     #[test]
@@ -308,6 +344,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("is journaled on"));
+        assert!(!error.to_string().contains("127.0.0.1"));
         drop(journal);
         let journal = Journal::open(&path)?;
         let result = place(&journal, job, &nodes, &peer, async |node, request| {

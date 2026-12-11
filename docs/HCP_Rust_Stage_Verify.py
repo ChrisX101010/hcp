@@ -173,7 +173,10 @@ class Stage:
 
     def start(self, node):
         node.server = OwnedProcess(
-            self.args("serve", "--bind", node.bind, "--state", node.state, *node.identity_args()),
+            self.args(
+                "serve", "--bind", node.bind, "--state", node.state,
+                "--show-address", *node.identity_args(),
+            ),
             f"{node.name} receiver",
         )
         self.children.append(node.server)
