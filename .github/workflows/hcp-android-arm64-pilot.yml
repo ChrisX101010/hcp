@@ -1,0 +1,137 @@
+name: HCP Android ARM64 pilot build
+
+on:
+  push:
+    branches: [test/hcp-android-arm64-976c5802]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'ChrisX101010/hcp' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SOURCE_COMMIT: 976c5802fab872c9df00a89131c6d45405624669
+      SOURCE_TREE: a0f92a7d1e3c6f1a16f0d2cbc54a9e12b8adda5d
+      RUST_VERSION: "1.100.1"
+      ANDROID_TARGET: aarch64-linux-android
+      ANDROID_NDK_VERSION: "29.0.14206865"
+      ANDROID_API: "28"
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+
+      - name: Cross-compile the exact HCP source for Android
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+          ndk="${ANDROID_HOME:?Android SDK is not available}/ndk/$ANDROID_NDK_VERSION"
+          llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          clang="$llvm/${ANDROID_TARGET}${ANDROID_API}-clang"
+          clangxx="$llvm/${ANDROID_TARGET}${ANDROID_API}-clang++"
+          revision=$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$ndk/source.properties")
+          test "$revision" = "$ANDROID_NDK_VERSION"
+          test -x "$clang"
+          test -x "$clangxx"
+          test -x "$llvm/llvm-ar"
+          test -x "$llvm/llvm-readelf"
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          "$clang" --version
+          cmake --version
+
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$ANDROID_TARGET"
+          rustc "+$RUST_VERSION" --version
+
+          export ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk" ANDROID_NDK="$ndk"
+          export CC_aarch64_linux_android="$clang"
+          export CXX_aarch64_linux_android="$clangxx"
+          export AR_aarch64_linux_android="$llvm/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/hcp-android-target"
+
+          # The pinned AWS-LC build script also supports a target-scoped CMake toolchain.
+          export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$RUNNER_TEMP/hcp-android-toolchain.cmake"
+          cat > "$CMAKE_TOOLCHAIN_FILE_aarch64_linux_android" <<CMAKE
+          set(ANDROID_ABI arm64-v8a CACHE STRING "Android ABI")
+          set(ANDROID_PLATFORM android-$ANDROID_API CACHE STRING "Minimum Android API")
+          include("$ndk/build/cmake/android.toolchain.cmake")
+          CMAKE
+
+          cargo "+$RUST_VERSION" build --locked --release --target "$ANDROID_TARGET" -p hcp-cli --bin hcp
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+          dist="$RUNNER_TEMP/hcp-android-dist"
+          mkdir -m 0755 "$dist"
+          install -m 0755 "$CARGO_TARGET_DIR/$ANDROID_TARGET/release/hcp" "$dist/hcp-android-arm64"
+          python3 -B - "$dist" "$llvm/llvm-readelf" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          dist = Path(sys.argv[1])
+          binary = dist / "hcp-android-arm64"
+          readelf = sys.argv[2]
+          header = subprocess.check_output([readelf, "-hW", binary], text=True)
+          if not re.search(r"^\s*Machine:\s+AArch64\s*$", header, re.MULTILINE):
+              raise SystemExit("Expected an AArch64 ELF executable")
+          if not re.search(r"^\s*Type:\s+DYN\b", header, re.MULTILINE):
+              raise SystemExit("Expected a position-independent Android executable")
+          segments = subprocess.check_output([readelf, "-lW", binary], text=True)
+          if "[Requesting program interpreter: /system/bin/linker64]" not in segments:
+              raise SystemExit("Expected the Android 64-bit system linker")
+          load_alignments = [int(line.split()[-1], 16) for line in segments.splitlines()
+                             if line.split()[:1] == ["LOAD"]]
+          if not load_alignments or min(load_alignments) < 16384:
+              raise SystemExit("Expected 16 KiB or larger ELF load alignment")
+          dynamic = subprocess.check_output([readelf, "-dW", binary], text=True)
+          dependencies = sorted(re.findall(r"Shared library: \[([^\]]+)\]", dynamic))
+          system_libraries = {"libandroid.so", "libc.so", "libdl.so", "liblog.so", "libm.so"}
+          if not dependencies or set(dependencies) - system_libraries:
+              raise SystemExit(f"Unexpected runtime libraries: {dependencies}")
+
+          def digest(path):
+              with path.open("rb") as source:
+                  return hashlib.file_digest(source, "sha256").hexdigest()
+
+          provenance = {
+              "scope": "Cross-compiled Android ARM64 CLI and ELF inspection",
+              "device_runtime": "PENDING",
+              "commit": os.environ["SOURCE_COMMIT"],
+              "source_tree": os.environ["SOURCE_TREE"],
+              "cargo_lock_sha256": digest(Path("Cargo.lock")),
+              "binary_sha256": digest(binary),
+              "target": os.environ["ANDROID_TARGET"],
+              "rust": os.environ["RUST_VERSION"],
+              "ndk": os.environ["ANDROID_NDK_VERSION"],
+              "min_android_api": int(os.environ["ANDROID_API"]),
+              "minimum_elf_load_alignment": min(load_alignments),
+              "system_libraries": dependencies,
+          }
+          data = json.dumps(provenance, indent=2) + "\n"
+          (dist / "provenance.json").write_text(data, encoding="utf-8")
+          print(data, end="")
+          PY
+
+      - name: Upload the Android ELF and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcp-android-arm64-976c5802
+          path: |
+            ${{ runner.temp }}/hcp-android-dist/hcp-android-arm64
+            ${{ runner.temp }}/hcp-android-dist/provenance.json
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
