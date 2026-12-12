@@ -83,8 +83,11 @@ python -I -B hcp_usb_smb_capacity.py inspect --data-directory RUN_SHARE_DIR --ru
 Record the client write and readback results and the independent phone
 allocation result. Record a real USB interruption separately. A successful
 reconnect after a completed write proves recovery of committed data in that
-experiment. An interrupted write can leave a partial lab file. The smoke
-checker can inspect an interrupted smoke write. A fresh run is required for
+experiment. An interrupted write can leave a partial lab file. After stopping the lab, run
+`inspect-unfinished` with the original run ID, share and size. Only a
+nonempty, byte-verified prefix shorter than the target qualifies. A valid
+prefix alone cannot establish what interrupted the write. Also check the
+client failure and absence of a completed manifest. A fresh run is required for
 a new write. This is a network
 drive milestone. Raw block mounts, application data safety under arbitrary
 power loss, production deployment and other device families require their own
@@ -99,3 +102,5 @@ and returned. Windows then read and verified the entire file. After the
 phone service stopped, Termux independently confirmed the same SHA-256 and
 33,591,296 allocated bytes. The experiment used local devices and no AWS
 resources. The USB interruption occurred after the write completed.
+
+See the [offline storage checks](../tools/storage_lab/README.md) for reproducible local experiments.

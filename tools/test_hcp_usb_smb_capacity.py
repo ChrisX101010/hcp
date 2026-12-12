@@ -77,6 +77,29 @@ class CapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(capacity.CapacityError, "unexpected_share_contents"):
             self.write()
 
+    def test_empty_file_cannot_prove_interruption_during_write(self):
+        self.payload.touch()
+        with self.assertRaisesRegex(capacity.CapacityError, "payload_size_mismatch"):
+            capacity.read_capacity(self.share, self.run_id, self.size, unfinished=True)
+
+    def test_completed_file_cannot_prove_interruption_during_write(self):
+        self.write()
+        with self.assertRaisesRegex(capacity.CapacityError, "payload_size_mismatch"):
+            capacity.read_capacity(self.share, self.run_id, self.size, unfinished=True)
+
+    def test_unfinished_full_run_checks_nonempty_prefix_and_rejects_corruption(self):
+        total = capacity.SIZES["full"]
+        count = self.size - 2
+        self.payload.write_bytes(b"".join(capacity.data_chunks(self.run_id, count)))
+        prefix = capacity.read_capacity(self.share, self.run_id, total, unfinished=True)
+        self.assertEqual(prefix["bytes"], count)
+        with self.payload.open("r+b") as stream:
+            byte = stream.read(1)
+            stream.seek(0)
+            stream.write(bytes([byte[0] ^ 1]))
+        with self.assertRaisesRegex(capacity.CapacityError, "payload_content_mismatch"):
+            capacity.read_capacity(self.share, self.run_id, total, unfinished=True)
+
     def test_partial_prefix_can_be_reconciled_without_writes(self):
         prefix_size = self.size - 2
         expected = capacity.write_capacity(self.share, self.manifest, self.run_id, self.size, prefix_size)

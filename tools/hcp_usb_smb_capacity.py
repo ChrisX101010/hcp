@@ -220,7 +220,7 @@ def read_capacity(root, run_id, planned_bytes, inspect=False, unfinished=False):
     with open_regular(root / PAYLOAD_NAME, "rb") as stream:
         before = os.fstat(stream.fileno())
         size = before.st_size
-        valid_size = 0 <= size < planned_bytes if unfinished else size == planned_bytes
+        valid_size = 0 < size < planned_bytes if unfinished else size == planned_bytes
         if not valid_size:
             raise CapacityError("payload_size_mismatch")
         for expected in data_chunks(run_id, size):
