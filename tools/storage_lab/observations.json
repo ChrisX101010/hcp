@@ -1,0 +1,104 @@
+{
+  "results": {
+    "scope": "local synthetic HTTP mock only",
+    "bytes": 33554432,
+    "sha256": "db7231023aa24f91c2ff3d8f290506bad1a6ff3eb98c9b552e468aa7b65b6c00",
+    "composite_example": "DOknW76gzmJj5nuMlx9Q3+gEZXWSH7z8LDJZ3dBnxrw=-4",
+    "results": {
+      "valid_put": "PASS",
+      "readback": "PASS",
+      "one_bit_flip": "PASS",
+      "truncated": "PASS",
+      "replacement_detected_by_manifest": "PASS",
+      "four_part_digest_differs": "PASS"
+    }
+  },
+  "admission": {
+    "schema": "hcp.usb-quic-integration.v1",
+    "result": "pass",
+    "scope": "loopback",
+    "checks": {
+      "quic_before_usb_denied": true,
+      "usb_same_key_proof": true,
+      "quic_after_usb_denied": true,
+      "quic_without_compute_scope_denied": true,
+      "quic_explicit_compute_scope_queued": true,
+      "quic_revoked_denied": true
+    }
+  },
+  "archive": {
+    "scope": "standalone, ephemeral keys, no HCP integration",
+    "bytes": 33554432,
+    "sha256": "db7231023aa24f91c2ff3d8f290506bad1a6ff3eb98c9b552e468aa7b65b6c00",
+    "checks": {
+      "readback": "PASS",
+      "wrong_recipient": "PASS",
+      "wrong_expected_version": "PASS",
+      "changed_signature": "PASS",
+      "truncated": "PASS",
+      "changed_ciphertext": "PASS",
+      "aead_independent": "PASS",
+      "substitute_signer": "PASS",
+      "reencrypt_new_recipient": "PASS",
+      "old_key_on_new_copy": "PASS"
+    }
+  },
+  "interrupt": {
+    "scope": "loopback client abort, synthetic file sink, no SMB, no USB",
+    "interrupted": {
+      "bytes": 16777216,
+      "sha256": "dad013d35dd0fee9cdd4a5422a2a73589f83fcb5eae043a94c53948463237e53",
+      "allocated_bytes": 16777216
+    },
+    "fresh": {
+      "bytes": 33554432,
+      "sha256": "be3a792cdf6ac2ba3587f139fc4865d9d606b23b48c8b461ade7a62bdacd9b12",
+      "allocated_bytes": 33554432
+    }
+  },
+  "recovery_candidate": {
+    "scope": "local temp filesystem, no USB or power loss",
+    "killed_writer": {
+      "schema": "hcp.usb-smb.capacity/v1",
+      "event": "partial_allocation_verified",
+      "bytes": 8388608,
+      "sha256": "765294f18089fc5d57718b83112ff574856a1279166201b454e84c98e27eee37",
+      "allocated_bytes": 8388608
+    },
+    "fresh_run": {
+      "schema": "hcp.usb-smb.capacity/v1",
+      "event": "allocation_verified",
+      "bytes": 33554432,
+      "sha256": "655a15bfb34a2c7af22d846c49eaf337348155722b5ec685441795ebbcff74db",
+      "allocated_bytes": 33554432
+    }
+  },
+  "restore": {
+    "scope": "new process, no reboot",
+    "wrong_password_rejected": true,
+    "encrypted_key_restore": true,
+    "sha256": "db7231023aa24f91c2ff3d8f290506bad1a6ff3eb98c9b552e468aa7b65b6c00"
+  },
+  "sealed": {
+    "scope": "test adapter + HCP TLS loopback; temporary keys and synthetic file",
+    "plaintext_bytes": 33554432,
+    "stored_bytes": 33558877,
+    "sha256": "db7231023aa24f91c2ff3d8f290506bad1a6ff3eb98c9b552e468aa7b65b6c00",
+    "signed_readback": true,
+    "changed_byte_rejected": true
+  },
+  "tls": {
+    "scope": "Linux loopback peer probe only",
+    "openssl": "OpenSSL 3.5.9 29 Sep 2026",
+    "default_server_group": 4588,
+    "explicit_P256_server_group": 23
+  },
+  "relay_load": {
+    "scope": "HCP TLS relay loopback, memory sink, no SMB or USB",
+    "bytes": 100000000000,
+    "sha256": "ddf23f564b7962dd28e9e9aecad8e4686a089101957f0632d35428340393ee25",
+    "elapsed_s": 518.51
+  },
+  "baseline": "72fbec4c2a100a182117689e414110caaed33b57",
+  "scope": "Local Linux tests with synthetic data. Prefix regression fix applied to candidate. No physical transfer, cloud upload or power cut."
+}
