@@ -2,7 +2,7 @@ name: HCP Linux release verification
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, mvp/agent-quic-staging]
     types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
 
@@ -14,7 +14,7 @@ jobs:
     if: >-
       github.event.repository.private == false &&
       (github.event_name == 'workflow_dispatch' ||
-       (github.event.pull_request.number == 2 &&
+       ((github.event.pull_request.number == 2 || github.event.pull_request.number == 4) &&
         github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
