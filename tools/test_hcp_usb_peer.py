@@ -129,10 +129,30 @@ class UsbPeerTests(unittest.TestCase):
 
     def test_expired_certificate_is_rejected_even_if_approved(self):
         expired = self.fixtures / "expired-phone.pem"
+        request = self.fixtures / "expired-phone.csr"
+        config = self.fixtures / "expired-phone.cnf"
+        (self.fixtures / "expired.index").write_text("", encoding="ascii")
+        (self.fixtures / "expired.serial").write_text("01\n", encoding="ascii")
+        config.write_text(
+            "[ca]\ndefault_ca = fixture\n"
+            "[fixture]\ndatabase = expired.index\nnew_certs_dir = .\nserial = expired.serial\n"
+            "default_md = sha256\npolicy = subject\nx509_extensions = server\n"
+            "[subject]\ncommonName = supplied\n"
+            "[server]\nbasicConstraints = critical,CA:FALSE\n"
+            "keyUsage = critical,digitalSignature\nextendedKeyUsage = serverAuth\n"
+            f"subjectAltName = DNS:{probe.SERVER_NAME}\n",
+            encoding="ascii",
+        )
         subprocess.run(
-            [self.openssl, "x509", "-in", str(self.phone[0]), "-key", str(self.phone[1]),
-             "-days", "-1", "-out", str(expired)],
+            [self.openssl, "req", "-new", "-key", str(self.phone[1]),
+             "-subj", f"/CN={probe.SERVER_NAME}", "-out", str(request)],
             check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=10,
+        )
+        subprocess.run(
+            [self.openssl, "ca", "-batch", "-notext", "-selfsign", "-config", str(config),
+             "-keyfile", str(self.phone[1]), "-cert", str(self.phone[0]), "-in", str(request),
+             "-startdate", "20000101000000Z", "-enddate", "20000102000000Z", "-out", str(expired)],
+            cwd=self.fixtures, check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=10,
         )
         approval = self.approve_certificate("expired-phone", expired)
         server, host_pin = probe.tls_context(True, expired, self.phone[1], self.host[0], self.host_approval)
