@@ -88,9 +88,11 @@ class UsbPeerTests(unittest.TestCase):
                                         server_name=server_name)
                     else:
                         error, reason = expected_failure
-                        with self.assertRaisesRegex(error, reason):
+                        with self.assertRaisesRegex(error, reason) as caught:
                             probe.run_probe(raw, listener.getsockname(), client, phone_pin, phone_approval,
                                             server_name=server_name)
+                        if error == (OSError, probe.ProbeError) and isinstance(caught.exception, probe.ProbeError):
+                            self.assertEqual(str(caught.exception), "incomplete_probe")
                 return service.result(timeout=3)
 
     def assert_probe_rejected(self, contexts, error, reason):
@@ -106,7 +108,15 @@ class UsbPeerTests(unittest.TestCase):
         self.assertEqual(digest.call_count, 2)
 
     def test_unknown_client_with_same_subject_is_rejected(self):
-        self.assert_probe_rejected(self.contexts(host=self.unknown), OSError, ".+")
+        # TLS rejection may surface as EOF on Windows. Require the server's
+        # certificate verdict as well as the failed client exchange.
+        with mock.patch.object(probe, "output", wraps=probe.output) as output:
+            self.assert_probe_rejected(
+                self.contexts(host=self.unknown), (OSError, probe.ProbeError), ".+"
+            )
+        output.assert_called_once_with(
+            "peer_rejected", reason="peer_certificate_rejected", resource_grants=0
+        )
 
     def test_server_pin_is_enforced_even_when_certificate_is_trusted(self):
         server, host_pin, client, _, host_approval, _ = self.contexts()
