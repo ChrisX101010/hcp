@@ -156,7 +156,9 @@ def sync(stream):
 
 
 def save_manifest_part(stream, prefix, record, suffix):
-    stream.write(prefix + json.dumps(record, sort_keys=True).encode("ascii") + suffix)
+    data = prefix + json.dumps(record, sort_keys=True).encode("ascii") + suffix
+    if stream.write(data) != len(data):
+        raise CapacityError("short_manifest_write")
     sync(stream)
 
 
@@ -172,7 +174,15 @@ def manifest_start(run_id, target_bytes, planned_bytes):
 def write_capacity(root, manifest, run_id, target_bytes, planned_bytes):
     check_share(root, run_id, has_payload=False)
     digest = hashlib.sha256()
-    with open_regular(manifest, "xb") as evidence:
+    pending = manifest.with_name(manifest.name + ".pending")
+    try:
+        manifest.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise FileExistsError("manifest_exists")
+    with open_regular(pending, "xb") as evidence:
+        original = os.fstat(evidence.fileno())
         start = manifest_start(run_id, target_bytes, planned_bytes)
         save_manifest_part(evidence, b'{"plan":', start, b",\n")
         with open_regular(root / PAYLOAD_NAME, "xb") as stream:
@@ -186,23 +196,51 @@ def write_capacity(root, manifest, run_id, target_bytes, planned_bytes):
         check_share(root, run_id, has_payload=True)
         done = {"bytes": planned_bytes, "sha256": digest.hexdigest()}
         save_manifest_part(evidence, b'"result":', done, b"}\n")
+    # Never publish failing or interrupted final syncs. No overwrite on collision.
+    if not os.path.samestat(original, path_info(pending, stat.S_IFREG)):
+        raise CapacityError("file_identity_changed")
+    if os.name == "nt":
+        os.rename(pending, manifest)  # Windows rejects an existing destination.
+    else:
+        os.link(pending, manifest, follow_symlinks=False)
+        pending.unlink()
+        fd = os.open(manifest.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     return done
 
 
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
 def read_manifest(manifest, expected):
+    if manifest.name.endswith(".pending"):
+        raise CapacityError("invalid_manifest")
+    try:
+        manifest.lstat()
+    except FileNotFoundError:
+        raise CapacityError("invalid_manifest") from None
     with open_regular(manifest, "rb") as evidence:
         raw = evidence.read(MANIFEST_LIMIT + 1)
     if len(raw) > MANIFEST_LIMIT or not raw.endswith(b"\n"):
         raise CapacityError("invalid_manifest")
     try:
-        record = json.loads(raw.decode("ascii"))
-    except ValueError:
+        record = json.loads(raw.decode("ascii"), object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
         raise CapacityError("invalid_manifest") from None
     if not isinstance(record, dict) or set(record) != {"plan", "result"}:
         raise CapacityError("invalid_manifest")
     done = record["result"]
     if (
         record["plan"] != expected
+        or type(record["plan"]["target_bytes"]) is not int
+        or type(record["plan"]["planned_bytes"]) is not int
         or not isinstance(done, dict)
         or set(done) != {"bytes", "sha256"}
         or type(done["bytes"]) is not int
@@ -292,7 +330,11 @@ def main(argv=None):
     parser.add_argument("--manifest")
     parser.add_argument("--data-directory")
     try:
-        event, result = run(parser.parse_args(argv))
+        args = parser.parse_args(argv)
+        event, result = run(args)
+        result["run_id"] = args.run_id
+        result["mode"] = args.mode
+        result["target_bytes"] = SIZES[args.size or "smoke"]
         print(json.dumps({"schema": SCHEMA, "event": event, **result}))
         return 0
     except CapacityError as error:
