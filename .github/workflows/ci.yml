@@ -44,10 +44,41 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
+      - name: Verify USB identity and QUIC authorization on loopback
+        run: python3 -I -B tools/test_hcp_usb_integration.py --hcp "$PWD/target/debug/hcp"
+
       - name: Audit locked Rust dependencies
         run: |
           cargo install cargo-audit --version 0.23.0 --locked
           cargo audit --deny warnings
+
+  usb-storage:
+    name: USB storage tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Test USB identity, block storage, and SMB relay
+        run: python -I -B -m unittest discover -s tools -p 'test_hcp_usb_*.py' -v
+      - name: Check Termux launcher syntax
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for launcher in tools/HCP_{USB,Block,SMB}_Termux.sh; do
+            bash -n "$launcher"
+          done
+      - name: Verify Windows USB link reporting
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\tools\Get-HcpUsbPeerLink.ps1 -SelfTest
 
   hardware:
     name: simulate + synthesize AES core
