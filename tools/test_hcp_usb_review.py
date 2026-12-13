@@ -117,6 +117,25 @@ class Review(TestCase):
 
 
 class Rehearsal(TestCase):
+    def test_fixed_drive_cannot_be_used_as_remote_share(self):
+        import sys
+        from types import SimpleNamespace
+
+        # Exercise the real policy on every host, outside the CLI fixture.
+        with (mock.patch.object(c, "os", SimpleNamespace(name="nt")),
+              mock.patch.object(c, "drive_type", return_value=c.DRIVE_FIXED) as lookup):
+            with self.assertRaisesRegex(c.CapacityError, "mapped_drive_required"):
+                c.windows_share("x:")
+            lookup.assert_called_once_with("X:\\")
+
+        if sys.platform == "win32":
+            with tempfile.TemporaryDirectory() as tmp:
+                drive = Path(tmp).resolve().drive
+                self.assertEqual(c.drive_type(drive + "\\"), c.DRIVE_FIXED)
+                with self.assertRaisesRegex(c.CapacityError, "mapped_drive_required"):
+                    c.windows_share(drive)
+
+
     def test_local_interruption_then_fresh_run(self):
         import contextlib
         import io
@@ -174,8 +193,6 @@ class Rehearsal(TestCase):
                         elif sys.platform == "win32":
                             with self.assertRaisesRegex(c.CapacityError, "local_lab_share_required"):
                                 c.inspection_share(str(share))
-                            with self.assertRaisesRegex(c.CapacityError, "mapped_drive_required"):
-                                c.windows_share(folder.drive)
                     else:
                         record("write", "write")
                         record("verify", "read")

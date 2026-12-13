@@ -6,7 +6,7 @@ import unittest
 
 def check(suite):
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    if not result.wasSuccessful() or result.skipped or result.testsRun < 69:
+    if not result.wasSuccessful() or result.skipped or result.testsRun < 70:
         raise SystemExit("USB suite failed, skipped tests or lost coverage")
 
 
