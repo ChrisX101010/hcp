@@ -121,8 +121,7 @@ class Rehearsal(TestCase):
         import contextlib
         import io
         import sys
-        if not sys.platform.startswith("linux"):
-            self.skipTest("needs Linux allocation accounting and flock")
+        linux = sys.platform.startswith("linux")
 
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
@@ -166,11 +165,34 @@ class Rehearsal(TestCase):
                         with mock.patch.object(c, "data_chunks", broken):
                             record("write")
                         record("verify")
-                        record("inspect-unfinished", "interrupted")
+                        self.assertFalse(manifest.exists())
+                        self.assertTrue(manifest.with_suffix(".json.pending").is_file())
+                        self.assertEqual((share / c.PAYLOAD_NAME).stat().st_size, c.CHUNK_BYTES)
+                        record("write")  # Cannot overwrite an interrupted run.
+                        if linux:
+                            record("inspect-unfinished", "interrupted")
+                        elif sys.platform == "win32":
+                            with self.assertRaisesRegex(c.CapacityError, "local_lab_share_required"):
+                                c.inspection_share(str(share))
+                            with self.assertRaisesRegex(c.CapacityError, "mapped_drive_required"):
+                                c.windows_share(folder.drive)
                     else:
                         record("write", "write")
                         record("verify", "read")
-                        record("inspect", "phone")
+                        written = json.loads((folder / "write.json").read_bytes())
+                        verified = json.loads((folder / "read.json").read_bytes())
+                        self.assertEqual(verified["bytes"], c.SIZES["smoke"])
+                        self.assertEqual(verified["sha256"], written["sha256"])
+                        if linux:
+                            record("inspect", "phone")
+                        else:
+                            # Client evidence alone cannot qualify physical storage.
+                            with self.assertRaises((ValueError, OSError)):
+                                gate.review(folder)
+                            with (share / c.PAYLOAD_NAME).open("r+b") as payload:
+                                payload.truncate(c.SIZES["smoke"] - 1)
+                            record("verify")
+                            return
 
             with self.assertRaises(ValueError):
                 gate.review(folder)  # Real gate must never accept a smoke run.
