@@ -22,6 +22,13 @@ import hcp_usb_peer as probe
 GIT_OPENSSL = Path(r"C:\Program Files\Git\mingw64\bin\openssl.exe")
 
 
+def classical_only(ctx):
+    if hasattr(ctx, "set_groups"):
+        ctx.set_groups("P-256")
+    else:
+        ctx.set_ecdh_curve("prime256v1")
+
+
 class UsbPeerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -100,6 +107,61 @@ class UsbPeerTests(unittest.TestCase):
             result = self.exchange(*contexts, expected_failure=(error, reason))
         self.assertEqual(result, (False, 1))
         digest.assert_not_called()
+
+    def test_classical_only_peer_is_denied_in_both_roles(self):
+        for side in (0, 2):
+            with self.subTest(side=side):
+                contexts = self.contexts()
+                classical_only(contexts[side])
+                with mock.patch.object(probe, "digest", wraps=probe.digest) as digest:
+                    self.assertEqual(self.exchange(
+                        *contexts, expected_failure=((ssl.SSLError, probe.ProbeError, ConnectionResetError), "hybrid_tls_required|SSL|TLS|alert|reset")
+                    ), (False, 1))
+                    digest.assert_not_called()
+
+    def test_group_unavailable_is_denied(self):
+        from types import SimpleNamespace
+        conn = SimpleNamespace(version=lambda: "TLSv1.3")
+        with self.assertRaisesRegex(probe.ProbeError, "hybrid_tls_required"):
+            probe.require_hybrid(conn)
+        conn._hcp_group = probe.HYBRID_ID
+        for name in (None, "X25519", "prime256v1", 4588):
+            conn.group = lambda: name
+            with self.assertRaisesRegex(probe.ProbeError, "hybrid_tls_required"):
+                probe.require_hybrid(conn)
+        conn.group = lambda: "X25519MLKEM768"
+        probe.require_hybrid(conn)
+        conn.version = lambda: "TLSv1.2"
+        with self.assertRaises(probe.ProbeError):
+            probe.require_hybrid(conn)
+
+    def test_unsupported_runtime_is_denied(self):
+        with mock.patch.object(ssl, "OPENSSL_VERSION_INFO", (3, 0, 0)):
+            with self.assertRaisesRegex(probe.ProbeError, "hybrid_tls_unavailable"):
+                self.contexts()
+
+    def test_hello_bounds_and_stale_observation(self):
+        from types import SimpleNamespace
+        def hello(extensions):
+            body = b"\x03\x03" + bytes(32) + b"\x00\x13\x01\x00"
+            body += len(extensions).to_bytes(2, "big") + extensions
+            return b"\x02" + len(body).to_bytes(3, "big") + body
+
+        share = b"\x00\x33\x04\x64\x11\xec\x04\x60" + bytes(1120)
+        valid = hello(share)
+        self.assertEqual(probe.server_group(valid), probe.HYBRID_ID)
+        for end in range(len(valid)):
+            self.assertIsNone(probe.server_group(valid[:end]))
+        for ext in (b"", share + share, share[:-1], share + b"x", share[:6],
+                    b"\x00\x33\x00\x05\x11\xec\x00\x01x"):
+            self.assertIsNone(probe.server_group(hello(ext)))
+        stream = SimpleNamespace(server_side=False)
+        probe.observe_group(stream, "read", None, 22, 2, valid)
+        self.assertEqual(stream._hcp_group, probe.HYBRID_ID)
+        probe.observe_group(stream, "read", None, 22, 2, hello(b""))
+        self.assertIsNone(stream._hcp_group)
+        probe.observe_group(stream, "write", None, 22, 2, valid)
+        self.assertIsNone(stream._hcp_group)
 
     def test_matching_peers_complete_the_proof(self):
         with mock.patch.object(probe, "digest", wraps=probe.digest) as digest:

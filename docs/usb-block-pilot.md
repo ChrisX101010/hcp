@@ -1,5 +1,8 @@
 # HCP file-backed block-storage pilot
 
+Both endpoints must meet the [hybrid TLS requirements](usb-peer-pilot.md#hybrid-key-agreement).
+Rebuild both bundles together. Legacy classical-only peers cannot connect.
+
 A Windows client can read and write numbered 4 KiB blocks in one explicitly
 provisioned file on the serving device. The file and the capacity it uses stay
 on that device. The pilot uses the USB peer's TLS 1.3 certificate pinning with

@@ -103,6 +103,26 @@ class SmbRelayTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(asyncio.gather(windows_task, phone_task), 5)
         self.assertEqual(self.backend_connections, 2)
 
+    async def test_classical_exchange_cannot_reach_backend(self):
+        peer_tests.classical_only(self.client_context)
+        with listener() as phone:
+            task = self.phone_session(phone)
+            try:
+                reader, writer = await asyncio.open_connection(
+                    *phone.getsockname(), ssl=self.client_context, server_hostname=smb.SERVER_NAME,
+                )
+                try:
+                    self.assertEqual(await asyncio.wait_for(reader.read(1), 3), b"")
+                finally:
+                    await smb.close_writer(writer)
+            except (smb.ssl.SSLError, ConnectionResetError):
+                pass
+            with self.assertRaises((smb.ProbeError, smb.ssl.SSLError)) as caught:
+                await asyncio.wait_for(task, 3)
+            if isinstance(caught.exception, smb.ProbeError):
+                self.assertEqual(str(caught.exception), "hybrid_tls_required")
+        self.assertEqual(self.backend_connections, 0)
+
     async def test_unapproved_certificate_never_opens_backend(self):
         rogue, _ = self.client_identity(self.identities.unknown)
         with listener() as phone:

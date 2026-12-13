@@ -1,5 +1,30 @@
 # Standalone HCP USB peer pilot
 
+## Hybrid key agreement
+
+Use CPython linked against OpenSSL 3.5 or newer with X25519MLKEM768
+enabled. Verify the library linked to Python rather than relying on the
+version of the openssl executable. Run the loopback test from the source
+tree with `python -I -B tools/storage_lab/tls_observe.py`. It needs the
+OpenSSL CLI for temporary certificates. Rebuild both pilot bundles from
+the same revision and reapprove current peer identities before use.
+
+The probe, block and SMB relay check both endpoints before application
+data or backend access. On Python 3.15+ the native group API restricts
+negotiation and checks the result. Older CPython uses its private TLS
+message callback to inspect the final ServerHello for each connection.
+On those builds a classical TLS handshake may finish and expose a peer
+certificate to the authenticated endpoint before application access is
+denied. Missing or unrecognized group evidence blocks access. Require the
+native API for production qualification. No automatic compatibility retry.
+
+Key exchange does not upgrade certificate signatures, encryption at rest
+or the identity of USB hardware. Use an isolated lab for untrusted devices.
+Device and driver behavior prior to HCP authentication is outside this
+policy. A valid certificate still requires explicit authorization.
+
+## Setup
+
 This pilot runs without the HCP runtime. Windows correlates a present USB
 network device with an active IPv4 interface and checks the direct route to the
 phone. The probe binds its outgoing socket to that interface and source address.

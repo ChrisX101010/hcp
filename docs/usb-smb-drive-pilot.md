@@ -1,5 +1,8 @@
 # HCP USB storage as a Windows network drive
 
+Both endpoints must meet the [hybrid TLS requirements](usb-peer-pilot.md#hybrid-key-agreement).
+Rebuild both bundles together. Legacy classical-only peers cannot connect.
+
 This opt-in pilot presents one disposable Termux directory as a Windows drive
 letter using the built-in SMB client. The backing files stay on the phone.
 Windows connects to a local HCP process. The HCP peer connection pins both

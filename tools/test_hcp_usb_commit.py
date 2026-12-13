@@ -73,3 +73,28 @@ class Commit(TestCase):
         out.write.return_value = 1
         with self.assertRaisesRegex(c.CapacityError, 'short_manifest_write'):
             c.save_manifest_part(out, b'', {}, b'')
+
+    def test_final_with_pending_is_ambiguous(self):
+        self.write()
+        self.pending.touch()
+        with self.assertRaises(c.CapacityError):
+            c.read_manifest(self.manifest, self.start)
+
+    def test_pending_appears_during_verify(self):
+        from argparse import Namespace
+        self.write()
+        args = Namespace(mode="verify", size="smoke", drive="X:", manifest="result.json",
+                         run_id=str(self.uid), data_directory=None)
+        original = c.read_capacity
+
+        def late(*params):
+            result = original(*params)
+            self.pending.touch()
+            return result
+
+        with (mock.patch.dict(c.SIZES, smoke=8195),
+              mock.patch.object(c, "windows_share", return_value=self.share),
+              mock.patch.object(c, "windows_manifest", return_value=self.manifest),
+              mock.patch.object(c, "read_capacity", late)):
+            with self.assertRaisesRegex(c.CapacityError, "invalid_manifest"):
+                c.run(args)

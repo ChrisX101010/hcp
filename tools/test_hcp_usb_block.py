@@ -160,6 +160,25 @@ class BlockTests(unittest.TestCase):
                             self.assertEqual(length, 0)
                         finished.result(timeout=7)
 
+    def test_classical_only_client_denied_before_block_access(self):
+        from test_hcp_usb_peer import classical_only
+        block.create_volume(self.image, 4)
+        before = self.image.read_bytes()
+        context, pin = self.client_context(self.client_identity)
+        classical_only(context)
+        with block.BlockVolume(self.image, writable=True) as volume:
+            with self.server(volume) as (address, finished):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
+                    with self.assertRaises((ssl.SSLError, peer.ProbeError, ConnectionResetError)):
+                        with block.open_client(raw, address, context, pin, self.client_approval,
+                                               server_name=SERVER_NAME):
+                            self.fail("classical client admitted")
+                error = finished.exception(timeout=7)
+                self.assertIsInstance(error, (ssl.SSLError, peer.ProbeError))
+                if isinstance(error, peer.ProbeError):
+                    self.assertEqual(str(error), "hybrid_tls_required")
+        self.assertEqual(before, self.image.read_bytes())
+
     def test_different_certificate_with_same_subject_cannot_read_volume(self):
         volume_id = block.create_volume(self.image, 4)
         with block.BlockVolume(self.image, writable=True) as volume:

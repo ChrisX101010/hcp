@@ -41,7 +41,7 @@ CLOSE_SECONDS = 1
 AUTH_FAILURE_LIMIT = 4
 AUTH_COOLDOWN_SECONDS = 5
 AUTH_FAILURE_REASONS = frozenset(("peer_certificate_rejected", "peer_pin_mismatch",
-                                  "tls_rejected", "unexpected_tls_session"))
+                                  "tls_rejected", "unexpected_tls_session", "hybrid_tls_required"))
 
 
 def report(event, **fields):

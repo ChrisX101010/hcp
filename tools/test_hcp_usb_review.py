@@ -21,8 +21,11 @@ class Review(TestCase):
         for label, (mode, event) in gate.EVENTS.items():
             uid, n = (self.short, 123) if label == 'interrupted' else (self.full, 8195)
             digest = hashlib.sha256(b''.join(c.data_chunks(uid, n))).hexdigest()
-            self.put(label, dict(schema=c.SCHEMA, mode=mode, run_id=str(uid), event=event,
-                                 bytes=n, sha256=digest, target_bytes=8195, allocated_bytes=12288))
+            row = dict(schema=c.SCHEMA, mode=mode, run_id=str(uid), event=event,
+                       bytes=n, sha256=digest, target_bytes=8195)
+            if label in ("phone", "interrupted"):
+                row["allocated_bytes"] = 12288
+            self.put(label, row)
         self.put("full", dict(plan=c.manifest_start(self.full,8195,8195),
                               result=dict(bytes=8195,sha256=digest)))
         self.pending = self.root / "aborted.json.pending"
@@ -63,3 +66,116 @@ class Review(TestCase):
         self.pending.write_bytes(self.pending.read_bytes()+b'"result":{} }')
         with self.assertRaises(ValueError):
             gate.review(self.root)
+
+    def test_conflicting_full_pending(self):
+        (self.root / "full.json.pending").touch()
+        with self.assertRaises(ValueError):
+            gate.review(self.root)
+
+    def test_bad_prefix_digest_before_streaming(self):
+        row = json.loads((self.root / "interrupted.json").read_bytes())
+        self.put("interrupted", {**row, "sha256": "invalid"})
+        with mock.patch.object(c, "data_chunks") as chunks:
+            with self.assertRaises(ValueError):
+                gate.review(self.root)
+            chunks.assert_not_called()
+
+    def test_late_manifest_conflict(self):
+        original = c.data_chunks
+
+        def late(uid, size):
+            yield from original(uid, size)
+            (self.root / "aborted.json").touch()
+
+        with mock.patch.object(c, "data_chunks", late), self.assertRaises(ValueError):
+            gate.review(self.root)
+
+    def test_unexpected_release_flag(self):
+        row = json.loads((self.root / "read.json").read_bytes())
+        self.put("read", {**row, "release": True})
+        with self.assertRaises(ValueError):
+            gate.review(self.root)
+
+    def test_changed_evidence_during_hash(self):
+        original = c.data_chunks
+        for path in self.root.iterdir():
+            before = path.read_bytes()
+
+            def late(uid, size):
+                yield from original(uid, size)
+                path.write_bytes(before + b' ')
+
+            with self.subTest(path=path.name), mock.patch.object(c, "data_chunks", late):
+                with self.assertRaises(ValueError):
+                    gate.review(self.root)
+            path.write_bytes(before)
+
+    def test_oversized_input(self):
+        (self.root / "write.json").write_bytes(b' ' * 4097)
+        with self.assertRaises(ValueError):
+            gate.review(self.root)
+
+
+class Rehearsal(TestCase):
+    def test_local_interruption_then_fresh_run(self):
+        import contextlib
+        import io
+        import sys
+        if not sys.platform.startswith("linux"):
+            self.skipTest("needs Linux allocation accounting and flock")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            original = c.data_chunks
+
+            def broken(uid, n):
+                yield next(original(uid, n))
+                raise OSError("injected interruption")
+
+            for name in ("aborted", "full"):
+                root = folder / name
+                share = root / "share"
+                share.mkdir(parents=True)
+                (root / "mode").write_bytes(b"smoke\n")
+                (root / "run.lock").touch()
+                uid = uuid4()
+                (share / c.MARKER_NAME).write_bytes((str(uid) + "\n").encode())
+                manifest = folder / (name + ".json")
+
+                def record(mode, label=None):
+                    args = [mode, "--run-id", str(uid), "--size", "smoke"]
+                    if mode in c.WINDOWS_MODES:
+                        args.extend(["--drive", "X:", "--manifest", str(manifest)])
+                    else:
+                        args.extend(["--data-directory", str(share)])
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        code = c.main(args)
+                    if label is None:
+                        self.assertEqual(code, 1)
+                        self.assertEqual(json.loads(output.getvalue())["event"], "capacity_incomplete")
+                    else:
+                        self.assertEqual(code, 0, output.getvalue())
+                        (folder / (label + ".json")).write_bytes(output.getvalue().encode("ascii"))
+
+                # Redirect Windows path resolution only. Exercise the actual CLI,
+                # manifest lifecycle, inspection lock and local payload writes.
+                with (mock.patch.object(c, "windows_share", return_value=share),
+                      mock.patch.object(c, "windows_manifest", return_value=manifest)):
+                    if name == "aborted":
+                        with mock.patch.object(c, "data_chunks", broken):
+                            record("write")
+                        record("verify")
+                        record("inspect-unfinished", "interrupted")
+                    else:
+                        record("write", "write")
+                        record("verify", "read")
+                        record("inspect", "phone")
+
+            with self.assertRaises(ValueError):
+                gate.review(folder)  # Real gate must never accept a smoke run.
+            with mock.patch.object(gate, "SIZE", c.SIZES["smoke"]):
+                report = gate.review(folder)
+            self.assertEqual(report["prefix_bytes"], c.CHUNK_BYTES)
+            self.assertFalse(report["release"])
+            self.assertFalse(report["physical_origin_verified"])

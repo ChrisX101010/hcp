@@ -226,8 +226,18 @@ def read_manifest(manifest, expected):
         manifest.lstat()
     except FileNotFoundError:
         raise CapacityError("invalid_manifest") from None
+    try:
+        manifest.with_name(manifest.name + ".pending").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise CapacityError("invalid_manifest")
     with open_regular(manifest, "rb") as evidence:
         raw = evidence.read(MANIFEST_LIMIT + 1)
+    return parse_manifest(raw, expected)
+
+
+def parse_manifest(raw, expected):
     if len(raw) > MANIFEST_LIMIT or not raw.endswith(b"\n"):
         raise CapacityError("invalid_manifest")
     try:
@@ -304,9 +314,10 @@ def run(args):
             result = write_capacity(root, manifest, run_id, target_bytes, planned_bytes)
             event = "partial_checkpoint_written" if args.mode == "interrupt" else "capacity_written"
             return event, result
-        expected = read_manifest(manifest, manifest_start(run_id, target_bytes, planned_bytes))
+        plan = manifest_start(run_id, target_bytes, planned_bytes)
+        expected = read_manifest(manifest, plan)
         result = read_capacity(root, run_id, planned_bytes)
-        if result != expected:
+        if result != expected or read_manifest(manifest, plan) != expected:
             raise CapacityError("manifest_payload_mismatch")
         event = "partial_checkpoint_verified" if args.mode == "verify-partial" else "capacity_verified"
         return event, result

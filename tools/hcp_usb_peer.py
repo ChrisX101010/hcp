@@ -94,6 +94,78 @@ def require_peer_approval(approval, pin):
         raise ProbeError("peer_approval_mismatch")
 
 
+HYBRID_GROUP = "X25519MLKEM768"
+HYBRID_ID = 0x11EC
+# TLS 1.3 server key share: X25519 public key plus ML-KEM-768 ciphertext.
+SERVER_SHARE_BYTES = 32 + 1088
+
+
+def server_group(data):
+    """Read only the key-share ID from an OpenSSL-processed ServerHello."""
+    if (len(data) < 44 or data[0] != 2 or data[4:6] != b"\x03\x03"
+            or int.from_bytes(data[1:4], "big") != len(data) - 4 or data[38] > 32):
+        return None
+    pos = 42 + data[38]
+    if pos + 2 > len(data) or data[pos - 1] != 0:
+        return None
+    if int.from_bytes(data[pos:pos + 2], "big") != len(data) - pos - 2:
+        return None
+    pos += 2
+    group = None
+    while pos < len(data):
+        if len(data) - pos < 4:
+            return None
+        tag, length = struct.unpack_from("!HH", data, pos)
+        pos += 4
+        if pos + length > len(data):
+            return None
+        if tag == 51:
+            if group is not None or length <= 4:
+                return None
+            group, size = struct.unpack_from("!HH", data, pos)
+            if size != length - 4 or (group == HYBRID_ID and size != SERVER_SHARE_BYTES):
+                return None
+        pos += length
+    return group
+
+
+def observe_group(connection, direction, version, content, kind, data):
+    # Older CPython has no public group() accessor. Never retain TLS bytes.
+    if int(content) == 22 and int(kind) == 2:
+        connection._hcp_group = None
+        expected = "write" if connection.server_side else "read"
+        if direction == expected:
+            connection._hcp_group = server_group(data)
+
+
+def configure_hybrid(context):
+    if ssl.OPENSSL_VERSION_INFO < (3, 5, 0):
+        raise ProbeError("hybrid_tls_unavailable")
+    if hasattr(context, "set_groups"):
+        try:
+            context.set_groups(HYBRID_GROUP)
+        except (ValueError, ssl.SSLError, NotImplementedError):
+            raise ProbeError("hybrid_tls_unavailable") from None
+    if hasattr(type(context), "_msg_callback"):
+        context._msg_callback = observe_group
+    elif not (hasattr(context, "set_groups") and hasattr(ssl.SSLSocket, "group")
+              and hasattr(ssl.SSLObject, "group")):
+        raise ProbeError("hybrid_tls_unavailable")
+
+
+def require_hybrid(stream):
+    if stream.version() != "TLSv1.3":
+        raise ProbeError("hybrid_tls_required")
+    native = getattr(stream, "group", None)
+    if native is not None:
+        name = native()
+        valid = isinstance(name, str) and name.lower() == HYBRID_GROUP.lower()
+    else:
+        valid = getattr(stream, "_hcp_group", None) == HYBRID_ID
+    if not valid:
+        raise ProbeError("hybrid_tls_required")
+
+
 def tls_context(server, cert, key, peer_cert, approval, *, alpn=ALPN):
     pem = read_bounded(peer_cert, MAX_CERT_BYTES).decode("ascii")
     if not CERTIFICATE.fullmatch(pem):
@@ -105,6 +177,7 @@ def tls_context(server, cert, key, peer_cert, approval, *, alpn=ALPN):
     context = ssl.SSLContext(mode)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.maximum_version = ssl.TLSVersion.TLSv1_3
+    configure_hybrid(context)
     context.options |= ssl.OP_NO_TICKET
     context.verify_mode = ssl.CERT_REQUIRED
     context.verify_flags |= ssl.VERIFY_X509_STRICT
@@ -135,6 +208,7 @@ def verify_tls_peer(stream, pin, *, alpn=ALPN):
         raise ProbeError("peer_pin_mismatch")
     if stream.selected_alpn_protocol() != alpn or stream.session_reused:
         raise ProbeError("unexpected_tls_session")
+    require_hybrid(stream)
 
 
 def receive_exact(stream, size, deadline):
