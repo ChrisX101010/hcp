@@ -5,13 +5,20 @@ import sys
 
 
 def windows_library_allowed(version):
-    major, minor, patch = version[:3]
+    # OpenSSL 3+ packs 0xMNN00PP0. CPython retains the legacy "fix"
+    # slot, so 3.5.10 is (3, 5, 0, 10, 0), not (3, 5, 10).
+    if len(version) != 5:
+        return False
+    major, minor, fix, patch, status = version
+    if fix != 0 or status != 0:
+        return False
     minimum = {(3, 5): 10, (3, 6): 5, (4, 0): 4, (4, 1): 1}.get((major, minor))
     return minimum is not None and patch >= minimum
 
 
 def main():
-    print(f"Python {platform.python_version()} linked to {ssl.OPENSSL_VERSION}", flush=True)
+    print(f"Python {platform.python_version()} linked to {ssl.OPENSSL_VERSION} "
+          f"version_info={ssl.OPENSSL_VERSION_INFO}", flush=True)
     if (sys.implementation.name != "cpython" or sys.version_info[:3] < (3, 15, 3)
             or sys.version_info.releaselevel != "final"):
         raise SystemExit("Candidate CI requires stable CPython >= 3.15.3")

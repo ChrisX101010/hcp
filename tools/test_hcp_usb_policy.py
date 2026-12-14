@@ -60,6 +60,19 @@ class CandidateRuntimeTests(unittest.TestCase):
     def test_windows_openssl_floors(self):
         from check_ci_tls import windows_library_allowed
         for major, minor, patch in [(3, 5, 10), (3, 6, 5), (4, 0, 4), (4, 1, 1)]:
-            self.assertTrue(windows_library_allowed((major, minor, patch)))
-            self.assertFalse(windows_library_allowed((major, minor, patch - 1)))
-        self.assertFalse(windows_library_allowed((5, 0, 0)))
+            self.assertTrue(windows_library_allowed((major, minor, 0, patch, 0)))
+            self.assertFalse(windows_library_allowed((major, minor, 0, patch - 1, 0)))
+        self.assertFalse(windows_library_allowed((5, 0, 0, 10, 0)))
+
+    def test_windows_openssl_cpython_layout(self):
+        from check_ci_tls import windows_library_allowed
+        # CPython 3.15.3 linked to OpenSSL 3.5.10 on windows-2025.
+        self.assertTrue(windows_library_allowed((3, 5, 0, 10, 0)))
+        self.assertFalse(windows_library_allowed((3, 5, 0, 9, 0)))
+
+    def test_windows_openssl_ambiguous_versions_rejected(self):
+        from check_ci_tls import windows_library_allowed
+        for version in ((3, 5, 10), (3, 5, 10, 0, 0), (3, 5, 0, 10, 1),
+                        (3, 5, 0, 10), (3, 5, 0, 10, 0, 0)):
+            with self.subTest(version=version):
+                self.assertFalse(windows_library_allowed(version))

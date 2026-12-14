@@ -555,10 +555,6 @@ version = "0.1.0"
 name = "hcp-fpga"
 version = "0.5.0-rc.1"
 dependencies = [
- "hcp-core",
- "hcp-package",
- "serde",
- "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
