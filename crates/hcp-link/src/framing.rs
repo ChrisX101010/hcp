@@ -145,7 +145,7 @@ pub struct Transmitter {
 impl Transmitter {
     /// `k` data shards, `m` parity shards. Up to `m` frames may be lost.
     pub fn new(k: usize, m: usize, stream_id: u32) -> Result<Self, FrameError> {
-        if k == 0 || m == 0 || k + m > 255 {
+        if k == 0 || m == 0 || k.saturating_add(m) > 255 {
             return Err(FrameError::BadParams);
         }
         let rs = ReedSolomon::new(k, m)?;
@@ -164,7 +164,7 @@ impl Transmitter {
             return Err(FrameError::PayloadTooLarge);
         }
         // shard length = ceil(total_len / k); all shards padded to equal length.
-        let shard_len = total_len.div_ceil(self.k).max(1);
+        let shard_len = total_len.saturating_sub(1) / self.k + 1;
         if shard_len > u16::MAX as usize {
             return Err(FrameError::PayloadTooLarge);
         }
@@ -312,6 +312,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validate_shard_counts_before_sizing() {
+        for (k, m) in [(0, 1), (1, 0), (255, 1), (usize::MAX, 1), (1, usize::MAX)] {
+            assert!(Transmitter::new(k, m, 0).is_err());
+            assert!(ReedSolomon::new(k, m).is_err());
+        }
+        assert!(Transmitter::new(1, 254, 0).is_ok());
+    }
+
+    #[test]
     fn roundtrip_no_loss() {
         let tx = Transmitter::new(4, 2, 0xABCD).unwrap();
         let payload = b"a compiled bitstream for aes128_enc, 971 LUT / 20 BRAM".to_vec();
@@ -354,8 +363,8 @@ mod tests {
         let mut rx = Reassembler::new();
         let accepted0 = rx.push(&frames[0]).unwrap();
         assert!(!accepted0, "corrupted frame must be rejected");
-        for i in 1..frames.len() {
-            rx.push(&frames[i]).unwrap();
+        for frame in frames.iter().skip(1) {
+            rx.push(frame).unwrap();
         }
         assert!(rx.is_complete());
         assert_eq!(rx.reconstruct().unwrap(), payload);

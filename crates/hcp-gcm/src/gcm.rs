@@ -168,7 +168,8 @@ fn ct_eq(a: &[u8; TAG_LEN], b: &[u8; TAG_LEN]) -> bool {
 /// under one key." Combine a per-node random 32-bit prefix with a 64-bit
 /// counter; the counter is checked for exhaustion. This is not the only valid
 /// strategy (random 96-bit nonces are fine below ~2^32 messages), but it makes
-/// the counter approach hard to misuse.
+/// the counter approach hard to misuse. A clone copies the counter state.
+/// Never use both copies with the same key or reset a prefix under that key.
 #[derive(Debug, Clone)]
 pub struct SequenceNonce {
     prefix: [u8; 4],
@@ -292,6 +293,15 @@ mod tests {
             gcm.decrypt(&hex("000000000000000000000000"), &[], &ct, &tag),
             Err(GcmError::AuthenticationFailed)
         );
+    }
+
+    #[test]
+    fn sequence_exhaustion_is_permanent() {
+        let mut seq = SequenceNonce::new([0; 4]);
+        seq.counter = u64::MAX - 1;
+        assert!(seq.next().is_some());
+        assert!(seq.next().is_none());
+        assert!(seq.next().is_none());
     }
 
     #[test]

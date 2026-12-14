@@ -6,7 +6,6 @@ license.workspace = true
 description = "HCP JSON-RPC protocol, registry, and P2P mesh networking"
 
 [dependencies]
-hcp-package = { path = "../hcp-package" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

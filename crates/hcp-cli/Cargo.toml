@@ -9,6 +9,10 @@ description = "HCP command-line tool — build, simulate, and deploy hardware"
 name = "hcp"
 path = "src/main.rs"
 
+[features]
+# Preserve the CLI feature name for existing builds.
+hcp-fpga = []
+
 [dependencies]
 hcp-core = { path = "../hcp-core" }
 hcp-ecc = { path = "../hcp-ecc" }
@@ -16,12 +20,9 @@ hcp-hdl = { path = "../hcp-hdl" }
 hcp-package = { path = "../hcp-package" }
 hcp-protocol = { path = "../hcp-protocol" }
 hcp-sim = { path = "../hcp-sim" }
-hcp-fpga = { path = "../hcp-fpga", optional = true }
 
 clap = { version = "4.5", features = ["derive", "cargo", "env"] }
 clap_complete = "4.5"
-indicatif.workspace = true
-console.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
