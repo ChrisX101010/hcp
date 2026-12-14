@@ -10,11 +10,13 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import sys
 import time
@@ -80,9 +82,39 @@ def link_peer(source, peer, prefix):
     return str(source_ip), str(peer_ip)
 
 
+def _check_approval_file(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not 64 <= info.st_size <= 66):
+        raise ProbeError("peer_approval_invalid")
+
+
+def _read_approval(path):
+    # The approval directory itself must remain under the operator's control.
+    before = os.lstat(path)
+    _check_approval_file(before)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        _check_approval_file(opened)
+        if not os.path.samestat(before, opened):
+            raise ProbeError("peer_approval_invalid")
+        data = os.read(fd, 67)
+        after = os.lstat(path)
+        _check_approval_file(after)
+        if (not os.path.samestat(opened, after) or len(data) != after.st_size
+                or opened.st_size != after.st_size or opened.st_mtime_ns != after.st_mtime_ns):
+            raise ProbeError("peer_approval_invalid")
+        return data
+    finally:
+        os.close(fd)
+
+
 def require_peer_approval(approval, pin):
     try:
-        fingerprint = read_bounded(approval, 66)
+        fingerprint = _read_approval(approval)
     except OSError:
         raise ProbeError("peer_approval_missing") from None
     except ProbeError:
@@ -146,10 +178,12 @@ def configure_hybrid(context):
             context.set_groups(HYBRID_GROUP)
         except (ValueError, ssl.SSLError, NotImplementedError):
             raise ProbeError("hybrid_tls_unavailable") from None
+    if (hasattr(context, "set_groups") and hasattr(ssl.SSLSocket, "group")
+            and hasattr(ssl.SSLObject, "group")):
+        return
     if hasattr(type(context), "_msg_callback"):
         context._msg_callback = observe_group
-    elif not (hasattr(context, "set_groups") and hasattr(ssl.SSLSocket, "group")
-              and hasattr(ssl.SSLObject, "group")):
+    else:
         raise ProbeError("hybrid_tls_unavailable")
 
 

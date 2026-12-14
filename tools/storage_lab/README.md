@@ -90,3 +90,12 @@ The code does not create a client or obtain credentials. The tests use
 in-memory streams exclusively. They verify integrity and reference matching
 without verifying a cloud connection, a service identity or an SDK.
 Do not grant resources or execute downloaded files based on this result.
+
+## Current candidate
+
+Historical test counts above describe earlier snapshots. Use
+`python -I -B -W error tools/check_usb_suite.py` for the current inventory
+and `python -I -B tools/storage_lab/tls_observe.py` for the TLS probe.
+A partial write, a clean restart and a sudden loss of device power are
+different experiments. A local Android digest does not certify a full
+Windows readback. Repeat device qualification for a new release candidate.

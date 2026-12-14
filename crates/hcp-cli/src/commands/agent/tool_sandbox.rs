@@ -159,7 +159,7 @@ mod linux {
             .and_then(|end| image.get(start..end))
             .context("invalid ELF program header table")?;
         let mut loadable = false;
-        for header in headers.chunks_exact(56) {
+        for header in headers.as_chunks::<56>().0 {
             let kind = u32::from_le_bytes(header[..4].try_into()?);
             ensure!(kind != 3, "tool image must run without an ELF interpreter");
             loadable |= kind == 1;
@@ -450,19 +450,22 @@ mod linux {
             let program = seccomp_program();
             let value =
                 |instruction: &[u8]| u32::from_ne_bytes(instruction[4..].try_into().unwrap());
-            let rules: Vec<_> = program.chunks_exact(8).collect();
-            assert_eq!(value(rules[1]), 0xc000_003e);
-            assert_eq!(value(rules[2]), libc::SECCOMP_RET_KILL_PROCESS);
+            let (rules, tail) = program.as_chunks::<8>();
+            assert!(tail.is_empty());
+            assert_eq!(value(&rules[1]), 0xc000_003e);
+            assert_eq!(value(&rules[2]), libc::SECCOMP_RET_KILL_PROCESS);
             assert_eq!(
                 value(rules.last().unwrap()),
                 libc::SECCOMP_RET_ERRNO | libc::EPERM as u32
             );
-            let allowed: Vec<_> = rules[4..rules.len() - 1]
-                .chunks_exact(2)
+            let (pairs, tail) = rules[4..rules.len() - 1].as_chunks::<2>();
+            assert!(tail.is_empty());
+            let allowed: Vec<_> = pairs
+                .iter()
                 .map(|pair| {
                     assert_eq!(pair[0][2..4], [0, 1]);
-                    assert_eq!(value(pair[1]), libc::SECCOMP_RET_ALLOW);
-                    value(pair[0]) as libc::c_long
+                    assert_eq!(value(&pair[1]), libc::SECCOMP_RET_ALLOW);
+                    value(&pair[0]) as libc::c_long
                 })
                 .collect();
             assert!(allowed.contains(&libc::SYS_write));

@@ -50,7 +50,7 @@ pub struct ReedSolomon {
 impl ReedSolomon {
     /// `k` data shards, `m` parity shards. Requires k>=1, m>=1, k+m<=255.
     pub fn new(k: usize, m: usize) -> Result<Self, RsError> {
-        if k == 0 || m == 0 || k + m > 255 {
+        if k == 0 || m == 0 || k.saturating_add(m) > 255 {
             return Err(RsError::BadParams);
         }
         let gf = Gf256::new();
@@ -60,16 +60,16 @@ impl ReedSolomon {
         // pass through unchanged). Rows k..n form a Cauchy matrix, which has the
         // property that every square submatrix is invertible over GF(256).
         let mut matrix = vec![vec![0u8; k]; n];
-        for i in 0..k {
-            matrix[i][i] = 1;
+        for (i, row) in matrix[..k].iter_mut().enumerate() {
+            row[i] = 1;
         }
         // Cauchy: entry = 1 / (x_i XOR y_j), with x and y drawn from disjoint
         // sets of distinct field elements. Use x_i = (k + i), y_j = j.
-        for i in 0..m {
+        for (i, row) in matrix[k..].iter_mut().enumerate() {
             let x = (k + i) as u8;
-            for j in 0..k {
+            for (j, entry) in row.iter_mut().enumerate() {
                 let y = j as u8;
-                matrix[k + i][j] = gf.inv(x ^ y);
+                *entry = gf.inv(x ^ y);
             }
         }
 
@@ -186,8 +186,8 @@ impl ReedSolomon {
 
             // normalize pivot row
             let inv = self.gf.inv(a[col][col]);
-            for x in 0..2 * n {
-                a[col][x] = self.gf.mul(a[col][x], inv);
+            for entry in &mut a[col] {
+                *entry = self.gf.mul(*entry, inv);
             }
             // eliminate other rows
             for row in 0..n {

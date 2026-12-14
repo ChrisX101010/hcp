@@ -109,3 +109,24 @@ uses the same client key in the USB and QUIC certificates. A compute request
 must be denied before the USB proof, after the USB proof and after enrollment
 without compute scope. Explicit compute enrollment must allow the request to
 queue. Revocation must restore denial.
+
+## Candidate checks
+
+Keep the approval file in a private, operator-controlled directory on a
+local filesystem. Approvals must be regular, single-link files. The reader
+rejects reparse points, changes of file identity during the read and extra
+records. This does not defend against compromise of the operator account.
+
+Run `python -I -B -W error tools/check_usb_suite.py` on Linux and Windows.
+Review changes to `tools/usb-tests.txt` alongside test changes. Each ID must
+be discovered and executed exactly once. The QUIC integration test and
+the physical pilot are separate checks outside that inventory.
+
+The candidate CI uses native TLS group APIs and reports Python's linked
+OpenSSL version. On Ubuntu review the updated distro package revision for
+backports. On Windows review the bundled version when updating Python.
+A successful loopback run on an older interpreter is only a rehearsal.
+
+Both Linux audits verify the SHA-256 of the RustSec cargo-audit binary
+before use. Update its release URL, digest and version check together.
+A download or advisory database failure blocks verification.

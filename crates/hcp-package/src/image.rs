@@ -121,10 +121,7 @@ impl HardwareImage {
     /// After this, the image is complete and ready for distribution.
     pub fn finalize(&self) -> std::io::Result<()> {
         // Write HCP manifest
-        let manifest_json = self
-            .manifest
-            .to_json()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let manifest_json = self.manifest.to_json().map_err(std::io::Error::other)?;
         fs::write(self.root.join("hcp.json"), &manifest_json)?;
 
         // Write OCI index.json pointing to our manifest
@@ -153,8 +150,7 @@ impl HardwareImage {
 
         fs::write(
             self.root.join("index.json"),
-            serde_json::to_string_pretty(&index)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?,
+            serde_json::to_string_pretty(&index).map_err(std::io::Error::other)?,
         )?;
 
         Ok(())

@@ -40,7 +40,7 @@ pub fn hamming_encode_8(data: u8) -> u16 {
     for &p in &PARITY_POS {
         let mut parity = 0;
         for bit in 1..=13 {
-            if bit & p == p && DATA_POS.iter().any(|&d| d == bit) {
+            if bit & p == p && DATA_POS.contains(&bit) {
                 parity ^= (encoded >> (bit - 1)) & 1;
             }
         }

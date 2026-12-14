@@ -1,5 +1,5 @@
 """Transport failure during file write. Disposable Linux loopback only."""
-import sys, pathlib, asyncio, hashlib, time, json, unittest, uuid, tempfile, os
+import sys, asyncio, hashlib, json, unittest, uuid, tempfile
 from unittest import mock
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -21,7 +21,7 @@ class Failure(lab.SmbRelayTests):
                     n+=f.write(b)
                     if first and n>=8*1024**2:
                         self.cut.set()
-                cap.sync(f)
+                await asyncio.to_thread(cap.sync, f)
             if n==self.target:
                 writer.write(b'OK')
                 await writer.drain()
@@ -52,7 +52,8 @@ class Failure(lab.SmbRelayTests):
                 r,out=await asyncio.open_connection(*windows.getsockname())
                 count=0
                 digest=hashlib.sha256()
-                for chunk in cap.data_chunks(uid,self.target):
+                chunks = iter(cap.data_chunks(uid, self.target))
+                while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
                     out.write(chunk)
                     digest.update(chunk)
                     count+=len(chunk)
@@ -66,11 +67,13 @@ class Failure(lab.SmbRelayTests):
                     await smb.close_writer(out)
                 await asyncio.wait_for(self.finished.wait(),10)
                 await asyncio.wait_for(asyncio.gather(p,w),10)
-                result=cap.read_capacity(root,uid,self.target,inspect=True,unfinished=i==0)
+                result = await asyncio.to_thread(
+                    cap.read_capacity, root, uid, self.target, inspect=True, unfinished=i == 0
+                )
                 if i==0:
                     self.assertGreater(result['bytes'],0)
                     with self.assertRaisesRegex(cap.CapacityError,'payload_size_mismatch'):
-                        cap.read_capacity(root,uid,self.target)
+                        await asyncio.to_thread(cap.read_capacity, root, uid, self.target)
                 else:
                     self.assertEqual(result['sha256'],digest.hexdigest())
                 report.append(result)

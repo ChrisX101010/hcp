@@ -84,8 +84,8 @@ fn generated_rtl_passes_fips197_vectors() {
 fn every_generated_sbox_arm_matches_the_field() {
     let v = hcp_crypto::generate_aes128_enc();
     let t = hcp_crypto::sbox_table();
-    for i in 0..256usize {
-        let needle = format!("8'h{:02x}: sbox = 8'h{:02x};", i, t[i]);
+    for (i, entry) in t.iter().enumerate() {
+        let needle = format!("8'h{:02x}: sbox = 8'h{:02x};", i, entry);
         assert!(v.contains(&needle), "missing S-box arm for {:#04x}", i);
     }
 }

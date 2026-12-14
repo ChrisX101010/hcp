@@ -88,10 +88,7 @@ jobs:
 
       - name: Audit locked Rust dependencies
         shell: bash
-        run: |
-          audit_root="$RUNNER_TEMP/hcp-audit"
-          cargo "+$RUST_VERSION" install cargo-audit --version 0.23.0 --locked --root "$audit_root"
-          PATH="$audit_root/bin:$PATH" cargo "+$RUST_VERSION" audit --deny warnings
+        run: bash tools/audit_locked.sh
 
       - name: Verify the static Linux release on private loopback
         shell: bash
