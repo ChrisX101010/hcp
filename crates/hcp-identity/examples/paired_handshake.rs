@@ -64,8 +64,10 @@ fn main() {
         FabricClass::Ice40,
         &free,
         65536,
-        trusted && sig_ok, // the real gate, no stubs
-        false,
+        hcp_fabric::OfferChecks {
+            signature_ok: trusted && sig_ok, // the real gate, no stubs
+            already_seen_nonce: false,
+        },
         1,
     );
     match decision {
@@ -99,8 +101,10 @@ fn main() {
         FabricClass::Ice40,
         &free,
         65536,
-        b_trust.is_trusted(&claimed) && sig_ok,
-        false,
+        hcp_fabric::OfferChecks {
+            signature_ok: b_trust.is_trusted(&claimed) && sig_ok,
+            already_seen_nonce: false,
+        },
         2,
     );
     println!("B's verdict: {decision:?}");

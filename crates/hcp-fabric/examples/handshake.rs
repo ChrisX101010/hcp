@@ -104,8 +104,10 @@ fn main() {
                 FabricClass::Ice40,
                 &advert.free,
                 advert.max_image_bytes,
-                verify_stub(&received),
-                false,
+                hcp_fabric::OfferChecks {
+                    signature_ok: verify_stub(&received),
+                    already_seen_nonce: false,
+                },
                 0xA5,
             );
             break d;

@@ -3,11 +3,12 @@ name = "hcp-fpga"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Phase 5: FPGA deployment via Yosys/nextpnr"
+description = "Offline FPGA image and admission checks"
 
 [dependencies]
+hcp-admit = { path = "../hcp-admit" }
+sha2.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

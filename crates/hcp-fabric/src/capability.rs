@@ -23,7 +23,7 @@ impl FabricClass {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse_label(s: &str) -> Option<Self> {
         Some(match s {
             "ice40" => FabricClass::Ice40,
             "ecp5" => FabricClass::Ecp5,
@@ -117,7 +117,9 @@ pub struct FabricCapability {
 impl FabricCapability {
     /// Can this node, right now, host a design of the given size and footprint?
     pub fn can_host(&self, image_bytes: u32, footprint: &ResourceBudget) -> bool {
-        image_bytes <= self.max_image_bytes && self.free.fits(footprint)
+        self.total.fits(&self.free)
+            && image_bytes <= self.max_image_bytes
+            && self.free.fits(footprint)
     }
 }
 
@@ -164,7 +166,7 @@ mod tests {
             FabricClass::Simulator,
         ] {
             assert_eq!(FabricClass::from_code(c.code()), Some(c));
-            assert_eq!(FabricClass::from_str(c.as_str()), Some(c));
+            assert_eq!(FabricClass::parse_label(c.as_str()), Some(c));
         }
     }
 }

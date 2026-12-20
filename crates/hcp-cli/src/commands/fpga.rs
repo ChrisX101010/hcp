@@ -3,7 +3,9 @@ use clap::{Args, Subcommand};
 
 #[derive(Subcommand, Debug)]
 pub enum FpgaCmd {
+    /// Reserved for deployment. No verified target profiles are available.
     Deploy(DeployCmd),
+    /// Show recognized FPGA families and deployment availability.
     List,
 }
 
@@ -25,10 +27,8 @@ pub fn run(cmd: FpgaCmd, _output_dir: &str) -> Result<()> {
             bail!("FPGA deployment is unavailable for board {}", deploy.board);
         }
         FpgaCmd::List => {
-            println!("Supported boards:");
-            println!("  • ice40      — Lattice iCE40-HX8K (open-source flow)");
-            println!("  • ecp5       — Lattice ECP5 (open-source flow)");
-            println!("  • xilinx*    — Requires Vivado license");
+            println!("Recognized FPGA families: ice40, ecp5");
+            println!("FPGA deployment is unavailable. No verified target profiles.");
         }
     }
     Ok(())

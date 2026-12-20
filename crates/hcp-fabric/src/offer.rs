@@ -140,29 +140,35 @@ impl PlacementState {
     }
 }
 
+/// Results supplied by the owner after checking this offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct OfferChecks {
+    pub signature_ok: bool,
+    pub already_seen_nonce: bool,
+}
+
 /// Reference decision logic an owner can use. Pure and side-effect-free so it is
 /// trivially testable; a real node wraps this with signature verification and a
 /// seen-nonce set (both live in the identity/transport layer).
 ///
-/// `already_seen_nonce` and `signature_ok` are passed in so this function stays
-/// pure and dependency-free.
+/// The caller supplies both checks for this exact signed offer.
 pub fn decide(
     offer: &PlacementOffer,
     our_id: &[u8; 32],
     our_class: FabricClass,
     free: &ResourceBudget,
     max_image_bytes: u32,
-    signature_ok: bool,
-    already_seen_nonce: bool,
+    checks: OfferChecks,
     next_lease_id: u64,
 ) -> PlacementDecision {
     if &offer.to != our_id {
         return PlacementDecision::Declined(DeclineReason::PolicyRefused);
     }
-    if !signature_ok {
+    if !checks.signature_ok {
         return PlacementDecision::Declined(DeclineReason::BadSignature);
     }
-    if already_seen_nonce {
+    if checks.already_seen_nonce {
         return PlacementDecision::Declined(DeclineReason::Replay);
     }
     if offer.class != our_class {
@@ -207,8 +213,10 @@ mod tests {
             FabricClass::Ice40,
             &free,
             65536,
-            true,
-            false,
+            OfferChecks {
+                signature_ok: true,
+                already_seen_nonce: false,
+            },
             100,
         );
         match d {
@@ -233,8 +241,10 @@ mod tests {
             FabricClass::Ice40,
             &free,
             65536,
-            false, // sig bad
-            false,
+            OfferChecks {
+                signature_ok: false,
+                already_seen_nonce: false,
+            },
             1,
         );
         assert_eq!(d, PlacementDecision::Declined(DeclineReason::BadSignature));
@@ -250,8 +260,10 @@ mod tests {
             FabricClass::Ice40,
             &free,
             65536,
-            true,
-            true, // seen nonce
+            OfferChecks {
+                signature_ok: true,
+                already_seen_nonce: true,
+            },
             1,
         );
         assert_eq!(d, PlacementDecision::Declined(DeclineReason::Replay));
@@ -268,8 +280,10 @@ mod tests {
             FabricClass::Ice40,
             &free,
             65536,
-            true,
-            false,
+            OfferChecks {
+                signature_ok: true,
+                already_seen_nonce: false,
+            },
             1,
         );
         assert_eq!(d, PlacementDecision::Declined(DeclineReason::PolicyRefused));
@@ -285,8 +299,10 @@ mod tests {
             FabricClass::Ice40,
             &free,
             65536,
-            true,
-            false,
+            OfferChecks {
+                signature_ok: true,
+                already_seen_nonce: false,
+            },
             1,
         );
         assert_eq!(

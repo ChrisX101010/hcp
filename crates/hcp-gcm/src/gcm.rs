@@ -180,10 +180,14 @@ impl SequenceNonce {
     pub fn new(prefix: [u8; 4]) -> Self {
         Self { prefix, counter: 0 }
     }
+}
+
+impl Iterator for SequenceNonce {
+    type Item = [u8; NONCE_LEN];
 
     /// Next nonce, or `None` if the 64-bit counter has been exhausted (which in
     /// practice never happens, but we refuse to wrap rather than reuse).
-    pub fn next(&mut self) -> Option<[u8; NONCE_LEN]> {
+    fn next(&mut self) -> Option<Self::Item> {
         let c = self.counter;
         self.counter = self.counter.checked_add(1)?;
         let mut n = [0u8; NONCE_LEN];
@@ -192,6 +196,8 @@ impl SequenceNonce {
         Some(n)
     }
 }
+
+impl std::iter::FusedIterator for SequenceNonce {}
 
 #[cfg(test)]
 mod tests {
