@@ -27,7 +27,9 @@ mod wire;
 pub use capability::{FabricCapability, FabricClass, ResourceBudget};
 /// Alias used by the `handshake` example for readability.
 pub use offer::decide as decide_stub;
-pub use offer::{decide, DeclineReason, PlacementDecision, PlacementOffer, PlacementState};
+pub use offer::{
+    decide, DeclineReason, OfferChecks, PlacementDecision, PlacementOffer, PlacementState,
+};
 pub use wire::{WireDecode, WireEncode, WireError};
 
 /// Protocol version. Bump on any breaking wire-format change; peers exchange

@@ -32,6 +32,8 @@
 //! Same principle: encode, transmit, rebuild.
 
 pub mod builder;
+#[cfg(feature = "lab-dual-proof")]
+pub mod dual_proof;
 pub mod image;
 pub mod manifest;
 

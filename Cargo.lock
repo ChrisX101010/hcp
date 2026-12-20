@@ -555,9 +555,10 @@ version = "0.1.0"
 name = "hcp-fpga"
 version = "0.5.0-rc.1"
 dependencies = [
+ "hcp-admit",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -599,6 +600,7 @@ dependencies = [
 name = "hcp-package"
 version = "0.5.0-rc.1"
 dependencies = [
+ "aws-lc-rs",
  "hcp-core",
  "hcp-ecc",
  "hcp-hdl",

@@ -1,8 +1,8 @@
-use std::{
-    io,
-    path::Path,
-    process::{Command, ExitStatus},
-};
+//! Offline FPGA image checks. No verified programming profiles are available.
+
+use hcp_admit::{Admission, AdmissionPolicy, DenyReason, DesignClaims};
+use sha2::{Digest, Sha256};
+use std::process::ExitStatus;
 use thiserror::Error;
 
 const LEGACY_PLACEHOLDER: &[u8] = &[0xAB, 0xCD, 0xEF];
@@ -15,7 +15,7 @@ pub enum FpgaError {
     ToolNotFound(String),
     #[error("Synthesis failed: {0}")]
     SynthesisError(String),
-    #[error("Bitstream generation requires a verified target profile for {0:?}")]
+    #[error("FPGA synthesis and programming require a verified target profile for {0:?}")]
     MissingTargetProfile(Board),
     #[error("An empty or placeholder bitstream cannot be programmed")]
     InvalidBitstream,
@@ -30,10 +30,28 @@ pub enum FpgaError {
 
 pub type Result<T> = std::result::Result<T, FpgaError>;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Board {
     Ice40,
     Ecp5,
+}
+
+#[derive(Error, Debug, PartialEq, Eq)]
+pub enum PreflightError {
+    #[error("An empty or placeholder bitstream cannot pass preflight")]
+    InvalidBitstream,
+    #[error("The declared fabric class does not match {0:?}")]
+    WrongBoard(Board),
+    #[error("The bitstream length does not match the declared size")]
+    SizeMismatch,
+    #[error("The bitstream, declared digest and operator pin must match")]
+    DigestMismatch,
+    #[error("Host policy refused the design: {0:?}")]
+    Denied(Vec<DenyReason>),
+}
+
+fn invalid_bitstream(bitstream: &[u8]) -> bool {
+    bitstream.is_empty() || bitstream == LEGACY_PLACEHOLDER
 }
 
 pub struct FpgaDeployer {
@@ -47,31 +65,49 @@ impl FpgaDeployer {
         Err(FpgaError::MissingTargetProfile(self.board))
     }
 
-    /// Invoke the programmer for an externally validated board-specific bitstream.
+    /// Check the supplied bytes against a trusted operator pin and host policy.
+    ///
+    /// Obtain `trusted_sha256` independently of the submitted image. The caller
+    /// must authenticate the claims upstream, including resource and ECC data.
+    /// Success covers only these checks, never physical compatibility or permission
+    /// to program hardware. This method performs no file or device I/O.
+    pub fn preflight(
+        &self,
+        bitstream: &[u8],
+        trusted_sha256: [u8; 32],
+        claims: &DesignClaims,
+        policy: &AdmissionPolicy,
+    ) -> std::result::Result<(), PreflightError> {
+        if invalid_bitstream(bitstream) {
+            return Err(PreflightError::InvalidBitstream);
+        }
+        let family = match self.board {
+            Board::Ice40 => "ice40",
+            Board::Ecp5 => "ecp5",
+        };
+        if claims.fabric_class != family {
+            return Err(PreflightError::WrongBoard(self.board));
+        }
+        if u32::try_from(bitstream.len()) != Ok(claims.image_bytes) {
+            return Err(PreflightError::SizeMismatch);
+        }
+        let digest: [u8; 32] = Sha256::digest(bitstream).into();
+        if digest != trusted_sha256 || digest != claims.digest {
+            return Err(PreflightError::DigestMismatch);
+        }
+        match policy.evaluate(claims) {
+            Admission::Admit => Ok(()),
+            Admission::Deny(reasons) => Err(PreflightError::Denied(reasons)),
+        }
+    }
+
+    /// A family alone cannot identify a safe programming target. Refuse before
+    /// staging a file or starting a programmer, even after successful preflight.
     pub async fn flash(&self, bitstream: &[u8]) -> Result<()> {
-        if bitstream.is_empty() || bitstream == LEGACY_PLACEHOLDER {
+        if invalid_bitstream(bitstream) {
             return Err(FpgaError::InvalidBitstream);
         }
-
-        let path = Path::new(&self.work_dir).join("output.bin");
-        std::fs::write(&path, bitstream)?;
-        let tool = match self.board {
-            Board::Ice40 => "iceprog",
-            Board::Ecp5 => "openFPGALoader",
-        };
-        tracing::info!("Flashing with {}...", tool);
-        check_programmer_result(tool, Command::new(tool).arg(&path).status())
-    }
-}
-
-fn check_programmer_result(tool: &'static str, result: io::Result<ExitStatus>) -> Result<()> {
-    match result {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(FpgaError::ProgrammingError { tool, status }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Err(FpgaError::ToolNotFound(tool.to_owned()))
-        }
-        Err(error) => Err(error.into()),
+        Err(FpgaError::MissingTargetProfile(self.board))
     }
 }
 
@@ -105,22 +141,5 @@ mod tests {
                 Err(FpgaError::InvalidBitstream)
             ));
         }
-    }
-
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn checks_programmer_exit_status_without_running_a_programmer() {
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt;
-        #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt;
-
-        let failure_code = if cfg!(unix) { 1 << 8 } else { 1 };
-        assert!(check_programmer_result("fixture", Ok(ExitStatus::from_raw(0))).is_ok());
-        assert!(matches!(
-            check_programmer_result("fixture", Ok(ExitStatus::from_raw(failure_code))),
-            Err(FpgaError::ProgrammingError { tool: "fixture", status })
-                if status.code() == Some(1)
-        ));
     }
 }

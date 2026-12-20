@@ -40,6 +40,9 @@ use std::path::{Path, PathBuf};
 
 use crate::manifest::{HcpManifest, LayerInfo, LayerType};
 
+const VERILOG_MEDIA: &str = "application/vnd.hcp.verilog.v1";
+const ECC_MEDIA: &str = "application/vnd.hcp.ecc-report.v1";
+
 /// An HCP Hardware Image on disk.
 pub struct HardwareImage {
     /// Root directory of the image
@@ -93,7 +96,7 @@ impl HardwareImage {
             layer_type: LayerType::GeneratedVerilog,
             digest: digest_str.clone(),
             size: content.len() as u64,
-            media_type: "application/vnd.hcp.verilog.v1".to_string(),
+            media_type: VERILOG_MEDIA.to_string(),
         });
 
         Ok(digest_str)
@@ -110,7 +113,7 @@ impl HardwareImage {
             layer_type: LayerType::EccProofs,
             digest: digest_str.clone(),
             size: report.len() as u64,
-            media_type: "application/vnd.hcp.ecc-report.v1".to_string(),
+            media_type: ECC_MEDIA.to_string(),
         });
 
         Ok(digest_str)
@@ -168,7 +171,7 @@ impl HardwareImage {
         })
     }
 
-    /// Verify integrity — check that all layer digests match their content.
+    /// Check canonical SHA-256 references, layer sizes, digests and known media types.
     ///
     /// This is like checking that the tape recording wasn't corrupted:
     /// every byte must hash to the digest recorded in the manifest.
@@ -182,16 +185,42 @@ impl HardwareImage {
         for layer in &self.manifest.layers {
             result.layers_checked += 1;
 
-            // Extract the hex digest from "sha256:abc123..."
-            let expected_hex = layer
-                .digest
-                .strip_prefix("sha256:")
-                .unwrap_or(&layer.digest);
+            // A digest must be one canonical filename before it enters a path.
+            let Some(expected_hex) = layer.digest.strip_prefix("sha256:").filter(|hex| {
+                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }) else {
+                result
+                    .layers_corrupted
+                    .push(format!("{:?}: invalid SHA-256 digest", layer.layer_type));
+                continue;
+            };
+
+            // Enforce the media types produced by this builder.
+            let wrong_media = match layer.layer_type {
+                LayerType::GeneratedVerilog => layer.media_type != VERILOG_MEDIA,
+                LayerType::EccProofs => layer.media_type != ECC_MEDIA,
+                _ => false,
+            };
+            if wrong_media {
+                result
+                    .layers_corrupted
+                    .push(format!("{:?}: incorrect media type", layer.layer_type));
+                continue;
+            }
 
             let blob_path = self.root.join("blobs/sha256").join(expected_hex);
 
             if blob_path.exists() {
                 let content = fs::read(&blob_path)?;
+                if content.len() as u64 != layer.size {
+                    result.layers_corrupted.push(format!(
+                        "{:?}: expected {} bytes, got {}",
+                        layer.layer_type,
+                        layer.size,
+                        content.len()
+                    ));
+                    continue;
+                }
                 let actual_hex = sha256_digest(&content);
 
                 if actual_hex == expected_hex {

@@ -3,10 +3,8 @@
 //! Every message serializes to a compact, fixed-layout byte string with a
 //! 4-byte header: `[version:u16][msg_type:u8][reserved:u8]`. There are no
 //! variable-length fields, so frames are tiny and unambiguous — a
-//! `FabricCapability` is 89 bytes, a `PlacementOffer` is 181. Both fit in a
-//! single BLE characteristic write or a couple of LoRa frames, which is the
-//! whole point: we ship *designs*, not data streams, so the control plane is
-//! frugal enough for any radio.
+//! `FabricCapability` is 73 bytes, a `PlacementOffer` is 189. Transports must
+//! handle framing and fragmentation for the negotiated payload size.
 //!
 //! Encoding is big-endian throughout. No dependency on serde — the format is
 //! small enough to own outright, and owning it means no version-skew surprises
@@ -78,6 +76,9 @@ fn check_header(bytes: &[u8], expect: u8) -> Result<usize, WireError> {
     if bytes[2] != expect {
         return Err(WireError::UnknownMsgType(bytes[2]));
     }
+    if bytes[3] != 0 {
+        return Err(WireError::BadEnum("reserved v1 byte"));
+    }
     Ok(4)
 }
 
@@ -134,6 +135,9 @@ impl WireDecode for FabricCapability {
         o += 12;
         let free = get_budget(bytes, o);
         o += 12;
+        if !total.fits(&free) {
+            return Err(WireError::BadEnum("free budget exceeds total"));
+        }
         let max_image_bytes = get_u32(bytes, o);
         o += 4;
         let epoch = get_u64(bytes, o);
@@ -273,6 +277,9 @@ impl WireDecode for PlacementDecision {
                         need: o + 2,
                         got: bytes.len(),
                     });
+                }
+                if bytes.len() != o + 2 {
+                    return Err(WireError::TrailingBytes(bytes.len() - (o + 2)));
                 }
                 let reason = DeclineReason::from_code(bytes[o + 1])
                     .ok_or(WireError::BadEnum("DeclineReason"))?;
